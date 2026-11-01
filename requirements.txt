@@ -1,0 +1,22 @@
+# Hybrid Agentic Memory System — Runtime Dependencies
+# Python >= 3.10
+
+# Ollama Python client — communicates with local Ollama service
+ollama>=0.6.2
+
+# MongoDB driver
+pymongo>=4.18.1
+
+# HTTP client (used by ollama package and general utility)
+requests>=2.32.5
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+streamlit>=1.40.0
+
+# Development / testing (not required at runtime)
+pytest>=9.1.1
+pytest-asyncio>=1.4.0
+
+# Voice Subsystem (Speech-to-Text & Text-to-Speech)
+faster-whisper>=1.0.0
+pyttsx3>=2.90
