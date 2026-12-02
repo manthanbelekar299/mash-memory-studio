@@ -2,7 +2,7 @@
 voice/voice_service.py
 ----------------------
 End-to-end voice integration service that connects:
-Speech-to-Text (faster-whisper) -> Existing Memory Pipeline -> Text-to-Speech (pyttsx3).
+Speech-to-Text (faster-whisper) -> Existing Memory Pipeline.
 
 CRITICAL ARCHITECTURE REQUIREMENT:
 Voice input uses the exact same memory classification, categorization, scoring,
@@ -15,7 +15,6 @@ import logging
 from typing import Any, BinaryIO, Optional
 
 from voice.stt import transcribe_audio
-from voice.tts import is_tts_enabled, set_tts_enabled, speak_text, synthesize_to_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +33,6 @@ def execute_voice_turn(
     recent_context: Optional[str] = None,
     conversation_id: Optional[str] = None,
     user_id: str = "default_user",
-    speak_response: Optional[bool] = None,
     filename_hint: Optional[str] = None,
 ) -> dict[str, Any]:
     """
@@ -43,11 +41,10 @@ def execute_voice_turn(
     2. Validate recognized text (fails gracefully on empty/unclear speech).
     3. Route recognized text into the existing process_input() pipeline.
     4. Retrieve relevant memories and generate response via existing Ollama logic.
-    5. Speak the response using pyttsx3 (if enabled).
 
     Returns:
         dict: Full response payload with recognized_text, response, memory_processing,
-              memories_used, and voice_output details.
+              and memories_used details.
     """
     # 1. Speech-to-Text
     stt_result = transcribe_audio(audio_source, filename_hint=filename_hint)
@@ -60,7 +57,6 @@ def execute_voice_turn(
             "response": "",
             "memory_processing": None,
             "memories_used": [],
-            "voice_output": {"spoken": False, "error": "Transcription failed."},
         }
 
     recognized_text = stt_result["text"].strip()
@@ -108,13 +104,6 @@ def execute_voice_turn(
     except Exception as exc:
         logger.warning("Could not record conversation audit message: %s", exc)
 
-    # 3. Text-to-Speech Output
-    should_speak = is_tts_enabled() if speak_response is None else bool(speak_response)
-    voice_info = {"spoken": False, "error": ""}
-    if should_speak and response_text:
-        tts_res = speak_text(response_text, wait=False)
-        voice_info = {"spoken": tts_res["spoken"], "error": tts_res["error"]}
-
     return {
         "success": True,
         "recognized_text": recognized_text,
@@ -123,5 +112,4 @@ def execute_voice_turn(
         "conversation_id": conv_id,
         "memories_used": [_memory_view(m) for m in memories],
         "memory_processing": processing,
-        "voice_output": voice_info,
     }

@@ -451,7 +451,7 @@ class AlexaOrb3D {
     this.corePointLight.intensity = 5.0;
   }
 
-  // Audio level hook (if voice input or TTS playback is active)
+  // Audio level hook (if voice input is active)
   setAudioLevel(amp) {
     this.audioLevel = Math.max(0, Math.min(1, amp));
   }

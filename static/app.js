@@ -23,7 +23,6 @@ const state = {
   graphPanX: 0,
   graphPanY: 0,
   floatActive: true,
-  voiceOutputEnabled: true,
   isRecordingVoice: false,
   voiceCancelled: false
 };
@@ -46,7 +45,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   initChatInput();
-  updateVoiceOutputUI();
+  initHeaderActions();
   init3DOrb();
   initGraphSimulation();
   refreshStatus();
@@ -54,7 +53,9 @@ document.addEventListener('DOMContentLoaded', () => {
   loadMemories();
   loadGraph();
   loadTelemetry();
-  loadCollections('projects');
+  if (document.getElementById('collectionsGrid')) {
+    loadCollections('projects');
+  }
 
   // Handle URL hash navigation
   window.addEventListener('hashchange', () => {
@@ -284,6 +285,7 @@ async function refreshStatus() {
       const data = await res.json();
       state.systemStatus.ollama = data.ollama?.status === 'connected';
       state.systemStatus.mongo = data.mongodb?.status === 'connected';
+      state.systemStatus.mongoFallback = !!data.mongodb?.fallback_active;
       state.systemStatus.model = data.ollama?.model_used || 'llama3.2:latest';
       state.systemStatus.dbName = data.mongodb?.db_name || 'agentic_memory';
       updateStatusBadges();
@@ -293,12 +295,16 @@ async function refreshStatus() {
 
   state.systemStatus.ollama = false;
   state.systemStatus.mongo = false;
+  state.systemStatus.mongoFallback = false;
   updateStatusBadges();
 }
 
 function updateStatusBadges() {
   const isOllama = !!state.systemStatus.ollama;
   const isMongo = !!state.systemStatus.mongo;
+  const isMongoFallback = !!state.systemStatus.mongoFallback;
+  const isDbAvailable = isMongo || isMongoFallback;
+  const mongoStatusLabel = isMongo ? 'Connected' : (isMongoFallback ? 'Local Vault' : 'Offline');
   const modelName = state.systemStatus.model || 'llama3.2:latest';
   const cleanModel = modelName.replace(':latest', '');
   const dbName = state.systemStatus.dbName || 'agentic_memory';
@@ -308,14 +314,14 @@ function updateStatusBadges() {
   const topMongoDot = document.getElementById('topMongoDot');
   const topMongoText = document.getElementById('topMongoText');
   if (topMongoPill) {
-    topMongoPill.className = isMongo ? 'top-conn-pill connected' : 'top-conn-pill offline';
-    topMongoPill.title = isMongo ? `MongoDB Database Connected (${dbName})` : 'MongoDB Disconnected';
+    topMongoPill.className = isDbAvailable ? 'top-conn-pill connected' : 'top-conn-pill offline';
+    topMongoPill.title = isMongo ? `MongoDB Database Connected (${dbName})` : (isMongoFallback ? `Local SQLite Vault Active (${dbName})` : 'MongoDB Disconnected');
   }
   if (topMongoDot) {
-    topMongoDot.className = isMongo ? 'conn-status-dot green' : 'conn-status-dot red';
+    topMongoDot.className = isDbAvailable ? 'conn-status-dot green' : 'conn-status-dot red';
   }
   if (topMongoText) {
-    topMongoText.textContent = isMongo ? 'Connected' : 'Offline';
+    topMongoText.textContent = mongoStatusLabel;
   }
 
   // 2. Top Bar Ollama Pill
@@ -343,10 +349,10 @@ function updateStatusBadges() {
   const panelMongoBadge = document.getElementById('panelMongoBadge');
   const sideMongoDbName = document.getElementById('sideMongoDbName');
 
-  if (sideMongoDot) sideMongoDot.className = isMongo ? 'status-dot-mini connected' : 'status-dot-mini offline';
-  if (sideMongoLabel) sideMongoLabel.textContent = isMongo ? 'Connected' : 'Offline';
-  if (panelMongoBadge) panelMongoBadge.className = isMongo ? 'service-card-badge connected' : 'service-card-badge offline';
-  if (sideMongoDbName) sideMongoDbName.textContent = isMongo ? dbName : 'Unavailable';
+  if (sideMongoDot) sideMongoDot.className = isDbAvailable ? 'status-dot-mini connected' : 'status-dot-mini offline';
+  if (sideMongoLabel) sideMongoLabel.textContent = mongoStatusLabel;
+  if (panelMongoBadge) panelMongoBadge.className = isDbAvailable ? 'service-card-badge connected' : 'service-card-badge offline';
+  if (sideMongoDbName) sideMongoDbName.textContent = isDbAvailable ? dbName : 'Unavailable';
 
   const sideOllamaDot = document.getElementById('sideOllamaDot');
   const sideOllamaLabel = document.getElementById('sideOllamaLabel');
@@ -399,10 +405,46 @@ function initChatInput() {
     }
   });
 
+  // File attachment into composer
+  const attachBtn = document.getElementById('btnAttachment');
+  const fileInput = document.getElementById('chatFileInput');
+  if (attachBtn && fileInput) {
+    attachBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const snippet = text.slice(0, 6000);
+        const prefix = input.value.trim() ? `${input.value.trim()}\n\n` : '';
+        input.value = `${prefix}[Attached: ${file.name}]\n${snippet}`;
+        input.style.height = 'auto';
+        input.style.height = Math.min(input.scrollHeight, 140) + 'px';
+        input.focus();
+      } catch (err) {
+        console.error('Failed to read attachment:', err);
+      } finally {
+        fileInput.value = '';
+      }
+    });
+  }
+}
+
+function initHeaderActions() {
+  const notifBtn = document.getElementById('btnNotifications');
+  if (notifBtn) {
+    notifBtn.addEventListener('click', () => switchTab('telemetry'));
+  }
+  const themeBtn = document.getElementById('btnThemeToggle');
+  if (themeBtn) {
+    themeBtn.addEventListener('click', () => {
+      document.body.classList.toggle('high-contrast-studio');
+    });
+  }
 }
 
 // ==========================================================================
-// Voice Subsystem (STT with faster-whisper & TTS with pyttsx3)
+// Voice Subsystem (STT with faster-whisper)
 // ==========================================================================
 let voiceMediaRecorder = null;
 let voiceAudioChunks = [];
@@ -559,62 +601,6 @@ function resetVoiceUI() {
   }
 }
 
-async function toggleVoiceOutput() {
-  state.voiceOutputEnabled = !state.voiceOutputEnabled;
-  updateVoiceOutputUI();
-
-  try {
-    await fetch(`${API_BASE}/voice/toggle`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: state.voiceOutputEnabled })
-    });
-  } catch (err) {}
-}
-
-function updateVoiceOutputUI() {
-  const btn = document.getElementById('btnVoiceOutputToggle');
-  const iconOn = document.getElementById('iconSpeakerOn');
-  const iconOff = document.getElementById('iconSpeakerOff');
-
-  if (!btn) return;
-
-  if (state.voiceOutputEnabled) {
-    btn.className = 'composer-icon-btn active';
-    btn.title = 'Spoken Responses (TTS): Enabled';
-    if (iconOn) iconOn.style.display = 'block';
-    if (iconOff) iconOff.style.display = 'none';
-  } else {
-    btn.className = 'composer-icon-btn muted';
-    btn.title = 'Spoken Responses (TTS): Muted';
-    if (iconOn) iconOn.style.display = 'none';
-    if (iconOff) iconOff.style.display = 'block';
-  }
-}
-
-async function speakMessageText(btn) {
-  const text = btn.getAttribute('data-text');
-  if (!text) return;
-
-  btn.style.color = '#38bdf8';
-  btn.textContent = '🔊 Speaking...';
-
-  try {
-    await fetch(`${API_BASE}/voice/speak`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, enable: true })
-    });
-  } catch (err) {
-    console.error("Speak error:", err);
-  } finally {
-    setTimeout(() => {
-      btn.style.color = '';
-      btn.textContent = '🔊 Speak';
-    }, 2500);
-  }
-}
-
 function formatMarkdown(text) {
   if (!text) return '';
   let safe = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -661,8 +647,7 @@ async function handleChatSubmit(e) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         content: text,
-        user_id: 'default_user',
-        speak: state.voiceOutputEnabled
+        user_id: 'default_user'
       })
     });
 
@@ -902,14 +887,6 @@ function appendChatMessage(role, content, isTyping = false, meta = null) {
 
       bubble.appendChild(card);
     }
-
-    // Interactive audio playback button
-    const speakBtn = document.createElement('button');
-    speakBtn.className = 'speech-action-btn';
-    speakBtn.setAttribute('data-text', content);
-    speakBtn.onclick = function() { speakMessageText(this); };
-    speakBtn.innerHTML = '🔊 Speak';
-    bubble.appendChild(speakBtn);
   } else {
     const p = document.createElement('p');
     p.textContent = content;
@@ -930,21 +907,6 @@ function appendChatMessage(role, content, isTyping = false, meta = null) {
 function removeChatMessage(id) {
   const el = document.getElementById(id);
   if (el) el.remove();
-}
-
-function clearChat() {
-  const thread = document.getElementById('chatThread');
-  thread.innerHTML = `
-    <div class="chat-welcome-card" id="chatWelcomeCard">
-      <div class="welcome-header">
-        <span class="welcome-avatar">🟣</span>
-        <div>
-          <h3>Chat Cleared</h3>
-          <p>Your chat thread has been reset. All stored memories in MASH remain persistent and accessible!</p>
-        </div>
-      </div>
-    </div>
-  `;
 }
 
 // ==========================================================================
@@ -1418,13 +1380,27 @@ const resetView = resetGraphView;
 // ==========================================================================
 async function loadMemories() {
   const grid = document.getElementById('vaultGrid');
-  grid.innerHTML = '<div class="loading-state">Loading memories...</div>';
+  if (grid) grid.innerHTML = '<div class="loading-state">Loading memories...</div>';
 
   try {
-    const res = await fetch(`${API_BASE}/memories?limit=150`);
-    if (res.ok) {
-      const data = await res.json();
-      state.allMemories = data.items || [];
+    const [resMain, resTemp] = await Promise.all([
+      fetch(`${API_BASE}/memories?limit=150`),
+      fetch(`${API_BASE}/memories?type=temporary&limit=50`).catch(() => null)
+    ]);
+    if (resMain.ok) {
+      const data = await resMain.json();
+      const merged = [...(data.items || [])];
+      const seenIds = new Set(merged.map(m => m.id));
+      if (resTemp && resTemp.ok) {
+        const tempData = await resTemp.json();
+        for (const item of (tempData.items || [])) {
+          if (!seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            merged.push(item);
+          }
+        }
+      }
+      state.allMemories = merged;
       renderVault();
       return;
     }
@@ -1443,6 +1419,7 @@ async function loadMemories() {
 function renderVault() {
   updateRightPanel();
   const grid = document.getElementById('vaultGrid');
+  if (!grid) return;
   const filter = state.vaultFilter.toLowerCase();
   const search = state.vaultSearch.toLowerCase();
 
@@ -1460,13 +1437,13 @@ function renderVault() {
   grid.innerHTML = list.map(m => `
     <div class="mem-card">
       <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-        <span class="mem-tag ${(m.memory_type || 'semantic').toLowerCase()}">${m.memory_type || 'MEMORY'}</span>
+        <span class="mem-tag ${escapeHtml((m.memory_type || 'semantic').toLowerCase())}">${escapeHtml(m.memory_type || 'MEMORY')}</span>
         <span style="font-size:11px; color:#94a3b8;">${m.created_at ? new Date(m.created_at).toLocaleDateString() : 'Active'}</span>
       </div>
-      <p style="font-size:13.5px; line-height:1.5; color:#ffffff; margin-bottom:12px; flex:1;">${m.content || ''}</p>
+      <p style="font-size:13.5px; line-height:1.5; color:#ffffff; margin-bottom:12px; flex:1;">${escapeHtml(m.content || '')}</p>
       <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid rgba(255,255,255,0.08); padding-top:8px; font-size:11.5px; color:#94a3b8;">
         <span>Score: <strong style="color:#ec4899;">${m.relevance ?? m.final_score ?? '0.85'}</strong></span>
-        <button style="background:none; border:none; color:#f87171; cursor:pointer;" onclick="deleteMemory('${m.id}')">Delete</button>
+        <button style="background:none; border:none; color:#f87171; cursor:pointer;" onclick="deleteMemory('${escapeHtml(m.id)}')">Delete</button>
       </div>
     </div>
   `).join('');
@@ -1492,24 +1469,24 @@ async function deleteMemory(id) {
   } catch (e) {}
   state.allMemories = state.allMemories.filter(m => m.id !== id);
   renderVault();
+  loadGraph();
+  loadTelemetry();
 }
 
 function openAddMemoryModal() {
-  document.getElementById('addMemoryModal').classList.add('open');
-}
-
-function closeModal(id) {
-  document.getElementById(id).classList.remove('open');
+  const modal = document.getElementById('addMemoryModal');
+  if (modal) modal.classList.add('open');
 }
 
 async function handleAddMemory(e) {
   e.preventDefault();
   const content = document.getElementById('newMemContent').value.trim();
+  if (!content) return;
   const type = document.getElementById('newMemType').value;
   const category = document.getElementById('newMemCategory').value.trim() || 'general';
-  const imp = parseFloat(document.getElementById('newMemImp').value) || 0.85;
-  const pers = parseFloat(document.getElementById('newMemPers').value) || 0.85;
-  const use = parseFloat(document.getElementById('newMemUse').value) || 0.80;
+  const imp = parseFloat(document.getElementById('newMemImp')?.value ?? '0.85') || 0.85;
+  const pers = parseFloat(document.getElementById('newMemPers')?.value ?? '0.85') || 0.85;
+  const use = parseFloat(document.getElementById('newMemUse')?.value ?? '0.80') || 0.80;
 
   const newMem = {
     content,
@@ -1518,7 +1495,8 @@ async function handleAddMemory(e) {
     importance_score: imp,
     persistence_score: pers,
     usefulness_score: use,
-    reason: 'Manual entry'
+    reason: 'Manual entry',
+    is_temporary: type.toUpperCase() === 'TEMPORARY'
   };
 
   try {
@@ -1528,8 +1506,10 @@ async function handleAddMemory(e) {
       body: JSON.stringify(newMem)
     });
     if (res.ok) {
+      document.getElementById('newMemContent').value = '';
       closeModal('addMemoryModal');
-      loadMemories();
+      await loadMemories();
+      loadGraph();
       return;
     }
   } catch (err) {}
@@ -1542,6 +1522,7 @@ async function handleAddMemory(e) {
     relevance: Number((imp * 0.35 + pers * 0.35 + use * 0.30).toFixed(2)),
     created_at: new Date().toISOString()
   });
+  document.getElementById('newMemContent').value = '';
   closeModal('addMemoryModal');
   renderVault();
 }
@@ -1551,13 +1532,14 @@ async function handleAddMemory(e) {
 // ==========================================================================
 function switchCollectionTab(tab) {
   state.currentCollection = tab;
-  document.getElementById('tabColProjects').classList.toggle('active', tab === 'projects');
-  document.getElementById('tabColDocs').classList.toggle('active', tab === 'documents');
+  document.getElementById('tabColProjects')?.classList.toggle('active', tab === 'projects');
+  document.getElementById('tabColDocs')?.classList.toggle('active', tab === 'documents');
   loadCollections(tab);
 }
 
 async function loadCollections(type) {
   const grid = document.getElementById('collectionsGrid');
+  if (!grid) return;
   grid.innerHTML = '<div class="loading-state">Loading items...</div>';
 
   try {
@@ -1574,13 +1556,14 @@ async function loadCollections(type) {
     { title: 'Dynamic Bubbles & Ropes Visualizer', content: 'Physics-based catenary rope spring simulation representing memory relationships.', category: 'Interactive UI' }
   ] : [
     { title: 'FastAPI REST Architecture Spec', content: 'Provides endpoints for /health, /chat, /memories, /memory/graph, and /analytics.', category: 'Documentation' },
-    { title: 'Verification & Pytest Suite', content: '173 automated tests covering schema validation and grounded chat generation.', category: 'Testing' }
+    { title: 'Verification & Pytest Suite', content: '184 automated tests covering schema validation and grounded chat generation.', category: 'Testing' }
   ];
   renderCollections(fallback);
 }
 
 function renderCollections(items) {
   const grid = document.getElementById('collectionsGrid');
+  if (!grid) return;
   if (items.length === 0) {
     grid.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:24px; color:#94a3b8;">No records in this collection.</div>';
     return;
@@ -1588,16 +1571,18 @@ function renderCollections(items) {
 
   grid.innerHTML = items.map(it => `
     <div class="col-card-box">
-      <h4 style="color:#ffffff; font-size:15px; margin-bottom:6px;">${it.title || it.name || 'Untitled'}</h4>
-      <p style="font-size:13px; color:#c9c3dd; line-height:1.45; margin-bottom:10px;">${it.content || it.description || 'No description.'}</p>
-      <span style="font-size:11px; color:#94a3b8; font-family:var(--font-mono);">Category: ${it.category || 'general'}</span>
+      <h4 style="color:#ffffff; font-size:15px; margin-bottom:6px;">${escapeHtml(it.title || it.name || 'Untitled')}</h4>
+      <p style="font-size:13px; color:#c9c3dd; line-height:1.45; margin-bottom:10px;">${escapeHtml(it.content || it.description || 'No description.')}</p>
+      <span style="font-size:11px; color:#94a3b8; font-family:var(--font-mono);">Category: ${escapeHtml(it.category || 'general')}</span>
     </div>
   `).join('');
 
-  if (state.currentCollection === 'projects') {
-    document.getElementById('countProjects').textContent = items.length;
-  } else {
-    document.getElementById('countDocs').textContent = items.length;
+  const countProj = document.getElementById('countProjects');
+  const countDocs = document.getElementById('countDocs');
+  if (state.currentCollection === 'projects' && countProj) {
+    countProj.textContent = items.length;
+  } else if (countDocs) {
+    countDocs.textContent = items.length;
   }
 }
 
@@ -1631,28 +1616,60 @@ async function handleAddDoc(e) {
 // Telemetry & Logs
 // ==========================================================================
 async function loadTelemetry() {
+  const totalEl = document.getElementById('teleTotal');
+  const impEl = document.getElementById('teleImp');
+  const relEl = document.getElementById('teleRel');
+  const useEl = document.getElementById('teleUse');
+
+  const avg = (arr) => arr.length ? (arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2) : '0.00';
+  const memImps = state.allMemories.map(m => Number(m.importance)).filter(n => !Number.isNaN(n));
+  const memRels = state.allMemories.map(m => Number(m.relevance ?? m.final_score)).filter(n => !Number.isNaN(n));
+  const memUses = state.allMemories.map(m => Number(m.confidence)).filter(n => !Number.isNaN(n));
+
   try {
-    const res = await fetch(`${API_BASE}/analytics`);
-    if (res.ok) {
-      const data = await res.json();
-      document.getElementById('teleTotal').textContent = data.total_memories ?? state.allMemories.length;
-      document.getElementById('teleImp').textContent = data.avg_importance ?? '0.86';
-      document.getElementById('teleRel').textContent = data.avg_final_score ?? '0.83';
-      document.getElementById('teleUse').textContent = data.avg_usefulness ?? '0.80';
+    const [analyticsRes, logsRes] = await Promise.all([
+      fetch(`${API_BASE}/analytics`),
+      fetch(`${API_BASE}/processing/logs?limit=50`)
+    ]);
+
+    if (logsRes.ok) {
+      const logsData = await logsRes.json();
+      if (Array.isArray(logsData.items) && logsData.items.length > 0) {
+        state.processingLogs = logsData.items.map(l => ({
+          timestamp: l.timestamp || l.created_at || new Date().toISOString(),
+          input: l.input || '',
+          memory_type: l.memory_type || 'N/A',
+          importance_score: l.importance_score ?? null,
+          persistence_score: l.persistence_score ?? null,
+          usefulness_score: l.usefulness_score ?? null,
+          final_score: l.final_score ?? null,
+          decision: l.decision || 'N/A',
+          stored: Boolean(l.stored)
+        }));
+      }
+    }
+
+    if (analyticsRes.ok) {
+      const data = await analyticsRes.json();
+      if (totalEl) totalEl.textContent = data.total_memories ?? state.allMemories.length;
+      if (impEl) impEl.textContent = data.avg_importance != null ? Number(data.avg_importance).toFixed(2) : avg(memImps);
+      if (relEl) relEl.textContent = data.avg_final_score != null ? Number(data.avg_final_score).toFixed(2) : avg(memRels);
+      if (useEl) useEl.textContent = data.avg_usefulness != null ? Number(data.avg_usefulness).toFixed(2) : avg(memUses);
       renderTelemetryLogs();
       return;
     }
   } catch (err) {}
 
-  document.getElementById('teleTotal').textContent = state.allMemories.length || '3';
-  document.getElementById('teleImp').textContent = '0.86';
-  document.getElementById('teleRel').textContent = '0.83';
-  document.getElementById('teleUse').textContent = '0.81';
+  if (totalEl) totalEl.textContent = state.allMemories.length;
+  if (impEl) impEl.textContent = avg(memImps);
+  if (relEl) relEl.textContent = avg(memRels);
+  if (useEl) useEl.textContent = avg(memUses);
   renderTelemetryLogs();
 }
 
 function renderTelemetryLogs() {
   const tbody = document.getElementById('teleTableBody');
+  if (!tbody) return;
   if (state.processingLogs.length === 0) {
     tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; padding:20px; color:#94a3b8;">No processing logs yet. Send a message in Chat!</td></tr>';
     return;
@@ -1661,11 +1678,11 @@ function renderTelemetryLogs() {
   tbody.innerHTML = state.processingLogs.map(l => `
     <tr>
       <td style="font-family:var(--font-mono); font-size:11px;">${new Date(l.timestamp).toLocaleTimeString()}</td>
-      <td style="max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${l.input}</td>
-      <td><span class="mem-tag ${(l.memory_type || 'other').toLowerCase()}">${l.memory_type}</span></td>
+      <td style="max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(l.input)}</td>
+      <td><span class="mem-tag ${escapeHtml((l.memory_type || 'other').toLowerCase())}">${escapeHtml(l.memory_type)}</span></td>
       <td style="font-family:var(--font-mono);">${l.importance_score ?? '-'}/${l.persistence_score ?? '-'}/${l.usefulness_score ?? '-'}</td>
       <td style="font-family:var(--font-mono); font-weight:700; color:#ec4899;">${l.final_score ?? '-'}</td>
-      <td><strong style="color:${l.decision === 'LONG_TERM' ? '#34d399' : '#f87171'}">${l.decision}</strong></td>
+      <td><strong style="color:${l.decision === 'LONG_TERM' ? '#34d399' : '#f87171'}">${escapeHtml(l.decision)}</strong></td>
       <td>${l.stored ? '✔ Stored' : 'Transient'}</td>
     </tr>
   `).join('');

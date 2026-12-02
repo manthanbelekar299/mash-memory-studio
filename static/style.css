@@ -845,16 +845,7 @@ html, body {
   background: rgba(255, 255, 255, 0.06);
 }
 
-/* Voice Subsystem (Mic STT & Speaker TTS Controls) */
-.composer-icon-btn.active {
-  color: #38bdf8;
-}
-
-.composer-icon-btn.muted {
-  color: #64748b;
-  opacity: 0.65;
-}
-
+/* Voice Subsystem (Mic STT Controls) */
 .composer-icon-btn.recording {
   color: #ef4444 !important;
   background: rgba(239, 68, 68, 0.2) !important;
@@ -961,27 +952,6 @@ html, body {
 .voice-cancel-btn:hover {
   background: rgba(255, 255, 255, 0.2);
   color: #ffffff;
-}
-
-/* Speaker button inside assistant messages */
-.speech-action-btn {
-  background: none;
-  border: none;
-  color: var(--text-muted);
-  cursor: pointer;
-  padding: 3px 6px;
-  border-radius: 4px;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  margin-top: 6px;
-  transition: all 0.15s ease;
-}
-
-.speech-action-btn:hover {
-  color: #38bdf8;
-  background: rgba(56, 189, 248, 0.1);
 }
 
 #chatInput {

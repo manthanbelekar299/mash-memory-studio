@@ -98,31 +98,22 @@ FastAPI provides:
 - Collections: `GET /projects`, `POST /projects`, `GET /documents`, `POST /documents`
 - Analytics: `GET /analytics`
 
-## Voice Subsystem (Speech-to-Text & Text-to-Speech)
+## Voice Subsystem (Speech-to-Text)
 
-MASH includes complete local voice interaction:
+MASH includes local Speech-to-Text voice input:
 
 - **Speech-to-Text (STT)**: Uses `faster-whisper` (default model `base`, `int8` quantization on CPU) to transcribe speech from microphone recordings. Audio is processed completely locally; empty/silent audio is handled safely without triggering memory fabrication.
-- **Text-to-Speech (TTS)**: Uses `pyttsx3` to speak final assistant responses through computer audio output and synthesize WAV audio for web browsers. Includes markdown/code filtering, response length throttling, and thread-safety locks.
-- **Voice Output Toggle**: Spoken responses can be enabled or muted dynamically via the UI speaker button, `POST /voice/toggle`, or CLI `:tts on/off`.
 - **Review Before Submit**: Voice input populates the message composer so users can review or edit recognized transcripts before submitting to the existing memory classification pipeline.
 
 ### Voice Endpoints
 - `POST /voice/transcribe`: Transcribes microphone audio recording via `faster-whisper`.
-- `POST /voice/speak`: Speaks text via `pyttsx3` on local computer audio output.
-- `POST /voice/synthesize`: Synthesizes text to WAV audio for browser playback or streaming.
-- `GET /voice/status`: Returns STT and TTS engine availability and configuration.
-- `POST /voice/toggle`: Toggles spoken responses on/off.
+- `GET /voice/status`: Returns STT engine availability and configuration.
 
 ### Voice Configuration (.env)
 ```dotenv
 WHISPER_MODEL_SIZE=base
 WHISPER_DEVICE=cpu
 WHISPER_COMPUTE_TYPE=int8
-TTS_ENABLED=true
-TTS_RATE=180
-TTS_VOLUME=1.0
-TTS_MAX_SPOKEN_WORDS=120
 ```
 
 ## Pre-Deployment Verification

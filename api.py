@@ -13,21 +13,17 @@ try:
 except ImportError:
     pass
 
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Response
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ai.ollama_client import check_ollama_connection, generate_baby_response
-from database.mongodb import MemoryDatabase, check_mongodb_connection
+from database.mongodb import MemoryDatabase, check_mongodb_connection, is_local_fallback_enabled
 from main import process_input
 from voice import (
     transcribe_audio,
-    speak_text,
-    synthesize_to_bytes,
-    is_tts_enabled,
-    set_tts_enabled,
     is_stt_available,
     WHISPER_MODEL_SIZE,
     WHISPER_DEVICE,
@@ -66,16 +62,6 @@ class ChatInput(BaseModel):
     recent_context: Optional[str] = Field(default=None, max_length=12000)
     conversation_id: Optional[str] = Field(default=None, max_length=100)
     user_id: Optional[str] = Field(default="default_user", max_length=100)
-    speak: Optional[bool] = Field(default=None)
-
-
-class VoiceSpeakInput(BaseModel):
-    text: str = Field(min_length=1, max_length=12000)
-    enable: Optional[bool] = None
-
-
-class VoiceToggleInput(BaseModel):
-    enabled: bool
 
 
 class ConversationCreate(BaseModel):
@@ -138,14 +124,19 @@ def _db() -> MemoryDatabase:
 def health() -> dict[str, Any]:
     ollama = check_ollama_connection()
     mongodb = check_mongodb_connection()
+    fallback_active = (not mongodb["connected"]) and is_local_fallback_enabled(mongodb.get("uri"))
     return {
         "status": "healthy" if ollama["connected"] and mongodb["connected"] else "degraded",
         "agent": "MASH",
         "ollama": {"status": "connected" if ollama["connected"] and ollama["model_found"] else "disconnected", **ollama},
-        "mongodb": {"status": "connected" if mongodb["connected"] else "disconnected", **mongodb},
+        "mongodb": {
+            "status": "connected" if mongodb["connected"] else "disconnected",
+            "fallback_active": fallback_active,
+            "storage_mode": "mongodb" if mongodb["connected"] else ("local_sqlite" if fallback_active else "offline"),
+            **mongodb,
+        },
         "voice": {
             "stt_model": WHISPER_MODEL_SIZE,
-            "tts_enabled": is_tts_enabled(),
         },
     }
 
@@ -164,6 +155,9 @@ def memory_process(payload: MemoryInput) -> dict[str, Any]:
                 "input": payload.content,
                 "memory_type": result.get("memory_type", "N/A"),
                 "memory_scope": result.get("memory_scope", "N/A"),
+                "importance_score": result.get("importance_score"),
+                "persistence_score": result.get("persistence_score"),
+                "usefulness_score": result.get("usefulness_score"),
                 "decision": result.get("decision", "N/A"),
                 "final_score": result.get("final_score"),
                 "threshold": result.get("threshold"),
@@ -216,6 +210,9 @@ def chat(payload: ChatInput) -> dict[str, Any]:
                 "input": payload.content,
                 "memory_type": processing.get("memory_type", "N/A"),
                 "memory_scope": processing.get("memory_scope", "N/A"),
+                "importance_score": processing.get("importance_score"),
+                "persistence_score": processing.get("persistence_score"),
+                "usefulness_score": processing.get("usefulness_score"),
                 "decision": processing.get("decision", "N/A"),
                 "final_score": processing.get("final_score"),
                 "threshold": processing.get("threshold"),
@@ -228,27 +225,16 @@ def chat(payload: ChatInput) -> dict[str, Any]:
     except Exception:
         pass
 
-    # Optional background spoken response via pyttsx3
-    should_speak = is_tts_enabled() if payload.speak is None else payload.speak
-    spoken_status = False
-    if should_speak and answer.get("response"):
-        try:
-            tts_res = speak_text(answer["response"], wait=False)
-            spoken_status = bool(tts_res.get("spoken", False))
-        except Exception:
-            pass
-
     return {
         "agent": "MASH",
         "response": answer["response"],
         "conversation_id": conv_id,
         "memories_used": [_memory_view(memory) for memory in memories],
         "memory_processing": processing,
-        "voice_output": {"enabled": is_tts_enabled(), "spoken": spoken_status},
     }
 
 
-# ── Voice Endpoints (STT & TTS) ───────────────────────────────────────────────
+# ── Voice Endpoints (STT) ─────────────────────────────────────────────────────
 
 @app.post("/voice/transcribe")
 async def voice_transcribe(file: UploadFile = File(...)) -> dict[str, Any]:
@@ -268,27 +254,9 @@ async def voice_transcribe(file: UploadFile = File(...)) -> dict[str, Any]:
     return res
 
 
-@app.post("/voice/speak")
-def voice_speak(payload: VoiceSpeakInput) -> dict[str, Any]:
-    """Speak text on the local computer audio output via pyttsx3."""
-    if payload.enable is not None:
-        set_tts_enabled(payload.enable)
-    res = speak_text(payload.text, wait=False)
-    return res
-
-
-@app.post("/voice/synthesize")
-def voice_synthesize(payload: VoiceSpeakInput):
-    """Synthesize text to WAV audio for browser playback or streaming."""
-    audio_bytes, err = synthesize_to_bytes(payload.text)
-    if not audio_bytes:
-        raise HTTPException(status_code=500, detail=err or "Speech synthesis failed.")
-    return Response(content=audio_bytes, media_type="audio/wav")
-
-
 @app.get("/voice/status")
 def voice_status() -> dict[str, Any]:
-    """Check voice subsystem status: faster-whisper and pyttsx3 availability."""
+    """Check voice subsystem status: faster-whisper availability."""
     stt_ok, stt_err = is_stt_available()
     return {
         "stt": {
@@ -297,24 +265,14 @@ def voice_status() -> dict[str, Any]:
             "device": WHISPER_DEVICE,
             "error": stt_err,
         },
-        "tts": {
-            "available": True,
-            "enabled": is_tts_enabled(),
-        },
     }
-
-
-@app.post("/voice/toggle")
-def voice_toggle(payload: VoiceToggleInput) -> dict[str, Any]:
-    """Toggle voice output (TTS) on or off."""
-    set_tts_enabled(payload.enabled)
-    return {"enabled": is_tts_enabled()}
 
 
 @app.post("/memories", status_code=201)
 def create_memory(payload: MemoryCreate) -> dict[str, Any]:
     database = _db()
     try:
+        is_temp = bool(payload.is_temporary) or payload.memory_type.strip().upper() == "TEMPORARY"
         final_score = round(payload.importance_score * 0.35 + payload.persistence_score * 0.35 + payload.usefulness_score * 0.30, 4)
         doc = {
             "memory_text": payload.content,
@@ -326,12 +284,12 @@ def create_memory(payload: MemoryCreate) -> dict[str, Any]:
             "usefulness_score": payload.usefulness_score,
             "confidence_score": payload.usefulness_score,
             "final_score": final_score,
-            "decision": "TEMPORARY" if payload.is_temporary else "LONG_TERM",
-            "long_term_beneficial": not payload.is_temporary,
+            "decision": "TEMPORARY" if is_temp else "LONG_TERM",
+            "long_term_beneficial": not is_temp,
             "reason": payload.reason,
             "user_id": payload.user_id,
         }
-        if payload.is_temporary:
+        if is_temp:
             inserted_id = database.insert_temporary_memory(doc)
             doc["_id"] = inserted_id
             return _memory_view(doc)

@@ -36,6 +36,7 @@ Environment variables:
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -47,6 +48,12 @@ from pymongo.errors import (
     OperationFailure,
     ServerSelectionTimeoutError,
 )
+
+from database.local_store import LocalMongoClient
+
+_REAL_MONGO_CLIENT = MongoClient
+_MONGO_DOWN_CACHE: dict[str, float] = {}
+_MONGO_RETRY_COOLDOWN_SECONDS = 15.0
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -60,6 +67,17 @@ MONGODB_DB: str = os.getenv("MONGODB_DATABASE", os.getenv("MONGODB_DB", "agentic
 COLLECTION_NAME: str = os.getenv("MONGODB_COLLECTION", "memories")
 
 VALID_MEMORY_TYPES = {"SEMANTIC", "EPISODIC", "PROCEDURAL", "TEMPORARY", "OTHER"}
+
+
+def is_local_fallback_enabled(uri: Optional[str] = None) -> bool:
+    """Return True when local SQLite fallback is allowed for unreachable local MongoDB."""
+    mode = os.getenv("MONGODB_LOCAL_FALLBACK", "true").strip().lower()
+    if mode in {"0", "false", "no", "off"}:
+        return False
+    if mode == "force":
+        return True
+    target_uri = (uri or MONGODB_URI).lower()
+    return "localhost" in target_uri or "127.0.0.1" in target_uri
 
 
 # ---------------------------------------------------------------------------
@@ -85,9 +103,12 @@ class MemoryDatabase:
         self,
         uri: Optional[str] = None,
         db_name: Optional[str] = None,
+        allow_local_fallback: Optional[bool] = None,
     ) -> None:
         self._uri = uri or MONGODB_URI
         self._db_name = db_name or MONGODB_DB
+        self._allow_local_fallback = allow_local_fallback
+        self._using_local_fallback = False
         self._client: Optional[MongoClient] = None
         self._collection: Optional[Collection] = None
         self._temporary_collection: Optional[Collection] = None
@@ -107,32 +128,78 @@ class MemoryDatabase:
 
     # ── Connection ─────────────────────────────────────────────────────────
 
+    def _bind_collections(self, db: object) -> None:
+        self._collection = db[COLLECTION_NAME]
+        self._temporary_collection = db["temporary_memories"]
+        self._conversations_collection = db["conversations"]
+        self._messages_collection = db["messages"]
+        self._relationships_collection = db["relationships"]
+        self._logs_collection = db["processing_logs"]
+
+    def _connect_local_fallback(self) -> None:
+        self._client = LocalMongoClient()
+        self._using_local_fallback = True
+        self._bind_collections(self._client[self._db_name])
+        self._ensure_indexes()
+        logger.warning(
+            "MongoDB unreachable (%s); using persistent local SQLite store for %s.",
+            self._uri,
+            self._db_name,
+        )
+
+    def _fallback_allowed(self) -> bool:
+        if self._allow_local_fallback is not None:
+            return bool(self._allow_local_fallback)
+        return is_local_fallback_enabled(self._uri)
+
     def connect(self) -> None:
         """
         Connect to MongoDB and initialise the collections and indexes.
 
+        Falls back to the persistent SQLite local store when local MongoDB
+        is unreachable and fallback is enabled.
+
         Raises
         ------
         ConnectionFailure
-            If MongoDB is unreachable.
+            If MongoDB is unreachable and local fallback is disabled.
         """
+        unpatched_client = MongoClient is _REAL_MONGO_CLIENT
+        last_down = _MONGO_DOWN_CACHE.get(self._uri, 0.0)
+        if (
+            unpatched_client
+            and self._fallback_allowed()
+            and (time.monotonic() - last_down) < _MONGO_RETRY_COOLDOWN_SECONDS
+        ):
+            self._connect_local_fallback()
+            return
+
+        is_local = "localhost" in self._uri.lower() or "127.0.0.1" in self._uri.lower()
+        timeout_ms = 400 if (unpatched_client and is_local) else 2000
+
         try:
             self._client = MongoClient(
                 self._uri,
-                serverSelectionTimeoutMS=2000,  # 2s timeout for fast failover
+                serverSelectionTimeoutMS=timeout_ms,
             )
-            # Ping to verify connection
             self._client.admin.command("ping")
-            db = self._client[self._db_name]
-            self._collection = db[COLLECTION_NAME]
-            self._temporary_collection = db["temporary_memories"]
-            self._conversations_collection = db["conversations"]
-            self._messages_collection = db["messages"]
-            self._relationships_collection = db["relationships"]
-            self._logs_collection = db["processing_logs"]
+            _MONGO_DOWN_CACHE.pop(self._uri, None)
+            self._using_local_fallback = False
+            self._bind_collections(self._client[self._db_name])
             self._ensure_indexes()
             logger.info("Connected to MongoDB: %s / %s", self._uri, self._db_name)
         except (ConnectionFailure, ServerSelectionTimeoutError) as exc:
+            if self._client is not None:
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+                self._client = None
+            if unpatched_client:
+                _MONGO_DOWN_CACHE[self._uri] = time.monotonic()
+            if self._fallback_allowed():
+                self._connect_local_fallback()
+                return
             logger.error("MongoDB connection failed: %s", exc)
             raise
 
@@ -141,6 +208,7 @@ class MemoryDatabase:
         if self._client:
             self._client.close()
             self._client = None
+            self._using_local_fallback = False
             self._collection = None
             self._temporary_collection = None
             self._conversations_collection = None
@@ -657,6 +725,7 @@ class MemoryDatabase:
                 return str(duplicate["_id"])
 
             # 2. Contradiction / Supersede Detection
+            old_id = None
             conflicting = self.detect_contradiction(
                 normalized["memory_text"],
                 category=normalized.get("category", ""),
@@ -710,6 +779,21 @@ class MemoryDatabase:
             })
             for related_id in memory.get("related_memory_ids", []):
                 edges.append({"source": memory_id, "target": str(related_id), "relationship": "related"})
+
+        if self._temporary_collection is not None:
+            try:
+                for temp_mem in self.get_temporary_memories(limit=max(1, limit // 4)):
+                    tid = temp_mem["_id"]
+                    if tid not in node_ids:
+                        node_ids.add(tid)
+                        nodes.append({
+                            "id": tid,
+                            "label": temp_mem.get("memory_text", "")[:80],
+                            "type": "temporary",
+                            "status": "temporary",
+                        })
+            except Exception:
+                pass
 
         # Load persisted relationships
         rel_col = self._relationships_collection
@@ -1069,8 +1153,12 @@ class MemoryDatabase:
         """
         self._require_connection()
         try:
-            result = self._collection.delete_one({"_id": ObjectId(memory_id)})
+            oid = ObjectId(memory_id)
+            result = self._collection.delete_one({"_id": oid})
             deleted = result.deleted_count > 0
+            if not deleted and self._temporary_collection is not None:
+                temp_result = self._temporary_collection.delete_one({"_id": oid})
+                deleted = temp_result.deleted_count > 0
             if deleted:
                 logger.info("Memory deleted: id=%s", memory_id)
             else:
@@ -1133,6 +1221,24 @@ class MemoryDatabase:
                 except Exception:
                     pass
 
+            avg_imp = avg_pers = avg_use = avg_final = 0.0
+            try:
+                docs = list(self._collection.find({**base_query, "retention_status": {"$ne": "superseded"}}).limit(500))
+                imps = [float(d["importance_score"]) for d in docs if isinstance(d, dict) and d.get("importance_score") is not None]
+                pers = [float(d["persistence_score"]) for d in docs if isinstance(d, dict) and d.get("persistence_score") is not None]
+                uses = [float(d.get("usefulness_score", d.get("confidence_score"))) for d in docs if isinstance(d, dict) and (d.get("usefulness_score") is not None or d.get("confidence_score") is not None)]
+                fins = [float(d["final_score"]) for d in docs if isinstance(d, dict) and d.get("final_score") is not None]
+                if imps:
+                    avg_imp = round(sum(imps) / len(imps), 2)
+                if pers:
+                    avg_pers = round(sum(pers) / len(pers), 2)
+                if uses:
+                    avg_use = round(sum(uses) / len(uses), 2)
+                if fins:
+                    avg_final = round(sum(fins) / len(fins), 2)
+            except Exception:
+                pass
+
             return {
                 "total_memories": total,
                 "semantic": semantic,
@@ -1141,6 +1247,10 @@ class MemoryDatabase:
                 "temporary": temp_count,
                 "long_term": total,
                 "superseded": superseded,
+                "avg_importance": avg_imp,
+                "avg_persistence": avg_pers,
+                "avg_usefulness": avg_use,
+                "avg_final_score": avg_final,
             }
         except Exception as exc:
             logger.error("Error computing memory statistics: %s", exc)
@@ -1233,8 +1343,10 @@ def check_mongodb_connection(
     """
     _uri = uri or MONGODB_URI
     _db = db_name or MONGODB_DB
+    is_local = "localhost" in _uri.lower() or "127.0.0.1" in _uri.lower()
+    timeout_ms = 400 if (MongoClient is _REAL_MONGO_CLIENT and is_local) else 2000
     try:
-        client = MongoClient(_uri, serverSelectionTimeoutMS=2000)
+        client = MongoClient(_uri, serverSelectionTimeoutMS=timeout_ms)
         client.admin.command("ping")
         client.close()
         return {"connected": True, "uri": _uri, "db_name": _db, "error": ""}

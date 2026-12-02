@@ -78,13 +78,13 @@ def _print_startup_status() -> None:
         print(f"MongoDB: UNAVAILABLE | {mongo_status['error']}")
 
     try:
-        from voice import is_tts_enabled, WHISPER_MODEL_SIZE
-        print(f"Voice  : READY | STT: faster-whisper ({WHISPER_MODEL_SIZE}) | TTS: {'ENABLED' if is_tts_enabled() else 'MUTED'}")
+        from voice import WHISPER_MODEL_SIZE
+        print(f"Voice  : READY | STT: faster-whisper ({WHISPER_MODEL_SIZE})")
     except Exception:
         print("Voice  : OPTIONAL | Web & API interface ready")
 
     print("=" * 60)
-    print("Type a statement and press Enter. Type ':tts on/off' to toggle voice.")
+    print("Type a statement and press Enter. Type ':voice <audio_path>' to transcribe audio.")
     print("Type 'quit' or 'exit' to stop.")
     print("=" * 60 + "\n")
 
@@ -408,14 +408,6 @@ def _print_result(result: dict[str, Any]) -> None:
     print(result["reason"])
     print("=" * 40)
 
-    try:
-        from voice import is_tts_enabled, speak_text
-        if is_tts_enabled():
-            speech_summary = f"{result.get('decision', 'Temporary')} memory. {result.get('reason', '')}"
-            speak_text(speech_summary, wait=False)
-    except Exception:
-        pass
-
 
 def main() -> None:
     _print_startup_status()
@@ -432,24 +424,6 @@ def main() -> None:
         if user_input.lower() in {"quit", "exit", "q"}:
             print("Goodbye!")
             sys.exit(0)
-
-        if user_input.lower() in {":tts on", ":voice on"}:
-            try:
-                from voice import set_tts_enabled
-                set_tts_enabled(True)
-                print("[Voice output ENABLED]")
-            except Exception as e:
-                print(f"[Voice toggle error: {e}]")
-            continue
-
-        if user_input.lower() in {":tts off", ":voice off"}:
-            try:
-                from voice import set_tts_enabled
-                set_tts_enabled(False)
-                print("[Voice output MUTED]")
-            except Exception as e:
-                print(f"[Voice toggle error: {e}]")
-            continue
 
         if user_input.lower().startswith(":transcribe ") or user_input.lower().startswith(":voice "):
             audio_path = user_input.split(" ", 1)[1].strip().strip('"').strip("'")

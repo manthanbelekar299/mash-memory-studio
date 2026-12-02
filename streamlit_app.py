@@ -23,7 +23,7 @@ except ImportError:
     pass
 
 from ai.ollama_client import check_ollama_connection, generate_baby_response
-from database.mongodb import MemoryDatabase, check_mongodb_connection
+from database.mongodb import MemoryDatabase, check_mongodb_connection, is_local_fallback_enabled
 from main import process_input
 import streamlit.components.v1 as components
 from bubble_graph import get_bubble_rope_html
@@ -162,22 +162,24 @@ with st.sidebar:
     page = st.radio("Navigate", ["AI Agent", "Memory Graph", "Long-Term Memory", "Semantic Memory", "Episodic Memory", "Temporary Memory", "Projects", "Documents", "Analytics", "Processing Logs", "Settings"], label_visibility="collapsed")
     st.divider()
     health_ollama, health_mongo = check_ollama_connection(), check_mongodb_connection()
+    db_ready = health_mongo["connected"] or is_local_fallback_enabled(health_mongo.get("uri"))
+    mongo_badge = "CONNECTED" if health_mongo["connected"] else ("LOCAL VAULT" if db_ready else "DISCONNECTED")
     st.markdown(f"Ollama: <span class={'status-ok' if health_ollama['connected'] and health_ollama['model_found'] else 'status-bad'}>{'CONNECTED' if health_ollama['connected'] and health_ollama['model_found'] else 'DISCONNECTED'}</span>", unsafe_allow_html=True)
-    st.markdown(f"MongoDB: <span class={'status-ok' if health_mongo['connected'] else 'status-bad'}>{'CONNECTED' if health_mongo['connected'] else 'DISCONNECTED'}</span>", unsafe_allow_html=True)
+    st.markdown(f"MongoDB: <span class={'status-ok' if db_ready else 'status-bad'}>{mongo_badge}</span>", unsafe_allow_html=True)
 
 
 def show_memories(memory_type: str | None, title: str) -> None:
     st.title(title)
     records = []
-    if health_mongo["connected"]:
+    if db_ready:
         try:
             records = _run_db(lambda db: db.get_memories_by_type(memory_type, 250) if memory_type else db.get_all_memories(250))
-            st.caption(f"{len(records)} persistent MongoDB record(s)")
+            st.caption(f"{len(records)} persistent record(s)")
         except Exception:
             records = [m for m in st.session_state.session_memories if not memory_type or m.get("memory_type") == memory_type]
             st.caption(f"{len(records)} session memory record(s)")
     else:
-        st.info("💡 MongoDB is offline. Displaying memories retained during the current session:")
+        st.info("💡 Database is offline. Displaying memories retained during the current session:")
         records = [m for m in st.session_state.session_memories if not memory_type or m.get("memory_type") == memory_type]
         st.caption(f"{len(records)} session record(s)")
 
@@ -190,3 +192,121 @@ def show_memories(memory_type: str | None, title: str) -> None:
         with st.expander(f"{memory.get('memory_type', 'MEMORY')} · {_memory_content(memory)[:90]}"):
             st.write(_memory_content(memory))
             st.json({key: value for key, value in memory.items() if key not in {"memory", "memory_text", "normalized_text"}}, expanded=False)
+
+
+def _show_collections(collection_name: str, title: str) -> None:
+    st.title(title)
+    with st.form(f"add_{collection_name}"):
+        doc_title = st.text_input("Title")
+        doc_category = st.text_input("Category", value="general")
+        doc_content = st.text_area("Content")
+        if st.form_submit_button(f"Add to {title}") and doc_title.strip():
+            if db_ready:
+                _run_db(lambda db: db.insert_collection_document(collection_name, {
+                    "title": doc_title.strip(),
+                    "category": doc_category.strip() or "general",
+                    "content": doc_content.strip(),
+                }))
+                st.success("Saved to database.")
+                st.rerun()
+            else:
+                st.warning("Database is disconnected.")
+
+    items = _run_db(lambda db: db.get_collection_documents(collection_name, 100)) if db_ready else []
+    if not items:
+        st.info(f"No records in {title}.")
+        return
+    for item in items:
+        with st.expander(f"{item.get('title', 'Untitled')} · {item.get('category', 'general')}"):
+            st.write(item.get("content", ""))
+
+
+if page == "AI Agent":
+    st.title("MASH • AI Memory Agent")
+    components.html(get_alexa_orb_html("idle"), height=280)
+    for msg in st.session_state.chat_messages:
+        with st.chat_message(msg["role"]):
+            st.write(msg["content"])
+
+    if prompt := st.chat_input("Message MASH..."):
+        st.session_state.chat_messages.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.write(prompt)
+
+        processing = process_input(prompt)
+        _record_log(prompt, processing)
+        if not processing.get("stored"):
+            st.session_state.session_memories.append({
+                "memory_text": prompt,
+                "memory_type": processing.get("memory_type", "TEMPORARY"),
+                "final_score": processing.get("final_score"),
+                "decision": processing.get("decision", "TEMPORARY"),
+            })
+
+        memories = []
+        if db_ready:
+            try:
+                memories = _run_db(lambda db: db.get_relevant_memories(prompt, limit=8))
+            except Exception:
+                memories = _search_session_memories(prompt, limit=8)
+        else:
+            memories = _search_session_memories(prompt, limit=8)
+
+        answer = generate_baby_response(prompt, memories, memory_processing=processing)
+        reply = answer.get("response") or processing.get("reason", "Processed.")
+        st.session_state.chat_messages.append({"role": "assistant", "content": reply})
+        with st.chat_message("assistant"):
+            st.write(reply)
+            st.caption(f"Type: {processing.get('memory_type', 'N/A')} | Decision: {processing.get('decision', 'N/A')} | Score: {processing.get('final_score')}")
+elif page == "Memory Graph":
+    st.title("Dynamic Memory Graph")
+    graph = _run_db(lambda db: db.get_graph(250)) if db_ready else {"nodes": [], "edges": []}
+    if not graph.get("nodes"):
+        st.info("No graph nodes stored yet. Chat with MASH to populate your memory graph.")
+    components.html(get_bubble_rope_html(graph.get("nodes", []), graph.get("edges", [])), height=660)
+elif page == "Long-Term Memory":
+    show_memories(None, "Long-Term Memory")
+elif page == "Semantic Memory":
+    show_memories("SEMANTIC", "Semantic Memory")
+elif page == "Episodic Memory":
+    show_memories("EPISODIC", "Episodic Memory")
+elif page == "Temporary Memory":
+    st.title("Temporary Memory")
+    temp_records = _run_db(lambda db: db.get_temporary_memories(250)) if db_ready else st.session_state.temporary_context
+    if not temp_records:
+        st.info("No active temporary memories.")
+    for item in temp_records:
+        with st.expander(_memory_content(item)[:90] or "Temporary Memory"):
+            st.write(_memory_content(item))
+            st.json(item, expanded=False)
+elif page == "Projects":
+    _show_collections("projects", "Projects")
+elif page == "Documents":
+    _show_collections("documents", "Documents")
+elif page == "Analytics":
+    st.title("Memory Analytics")
+    if db_ready:
+        stats = _run_db(lambda db: db.get_memory_statistics())
+        cols = st.columns(4)
+        cols[0].metric("Long-Term", stats.get("total_memories", 0))
+        cols[1].metric("Semantic", stats.get("semantic", 0))
+        cols[2].metric("Episodic", stats.get("episodic", 0))
+        cols[3].metric("Procedural", stats.get("procedural", 0))
+        st.json(stats)
+    else:
+        st.info("Database is disconnected.")
+elif page == "Processing Logs":
+    st.title("Processing Logs")
+    logs = _run_db(lambda db: db.get_processing_logs(100)) if db_ready else st.session_state.processing_logs
+    if not logs:
+        st.info("No processing logs recorded yet.")
+    else:
+        st.dataframe(logs, use_container_width=True)
+elif page == "Settings":
+    st.title("System Settings")
+    st.json({
+        "ollama": health_ollama,
+        "mongodb": health_mongo,
+        "modern_studio_url": "http://127.0.0.1:8000",
+        "legacy_streamlit_url": "http://localhost:8501/?legacy=true",
+    })
