@@ -157,4 +157,12 @@ def build_memory_document(
         doc["usefulness_score"] = round(float(analysis["usefulness_score"]), 4)
     if decision.get("final_score") is not None:
         doc["final_score"] = round(float(decision["final_score"]), 4)
+    if analysis.get("event_date"):
+        doc["event_date"] = str(analysis["event_date"])
+    if analysis.get("event_time"):
+        doc["event_time"] = str(analysis["event_time"])
+    if analysis.get("event_label"):
+        doc["event_label"] = str(analysis["event_label"])
+    if analysis.get("is_time_sensitive"):
+        doc["is_time_sensitive"] = bool(analysis["is_time_sensitive"])
     return doc

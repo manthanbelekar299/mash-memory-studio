@@ -13,6 +13,7 @@ that JSON before any final-score calculation or MongoDB storage happens.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import json
 import logging
 import os
@@ -46,6 +47,7 @@ Analyze every user statement using semantic understanding. Do not use keyword ma
 Your job is to extract, segment, and classify EVERY distinct piece of meaningful information from user statements based on semantic understanding.
 
 Extract atomic memory candidates from the user statement.
+- Normalize every candidate into a clean, concise third-person statement with proper spelling/capitalization (never store a bare single word like "Manthan" or raw typo-filled lowercase text; write "User's name is Manthan", "User's favorite language is Python", "User is studying for the GATE exam").
 - Support short sentences ("My name is Manthan", "I like cricket", "Nagpur").
 - Support compound statements with multiple facts ("I am Manthan, I like cricket, I bought a phone yesterday, and I plan to learn Python") -> split into separate atomic candidates.
 - Support long, informal, misspelled, or multilingual statements.
@@ -67,13 +69,15 @@ Standard Memory Types:
 - TEMPORARY: transient conditions, momentary context, current session-only remarks.
 - OTHER: general questions, chit-chat greetings, commands without lasting information.
 
-For Future Intentions and Goals (e.g. plans to buy something, goals to learn something):
+For Future Intentions, Scheduled Events, and Deadlines (e.g. plans to buy something, exams tomorrow, appointments, deadlines, trips):
 - Set memory_type to EPISODIC.
-- Set is_intention to true (do not treat intentions as completed past events).
-- Set category to "future_intention" or "goal".
+- Set is_intention to true (do not treat intentions or upcoming events as completed past events).
+- Set category to "upcoming_event" if it has a target date/time (e.g. tomorrow, Friday, tonight, next week), or "future_intention" / "goal" for general plans.
+- Include "event_date" in ISO YYYY-MM-DD format resolved against the Current Local Date provided in the prompt, and optional "event_time" if mentioned (e.g. "09:00", "morning", "evening").
+- Mark upcoming scheduled events (exams, interviews, meetings, deadlines, trips) as POTENTIAL_LONG_TERM with high importance_score (>= 0.85) and usefulness_score (>= 0.90).
 
 Memory Scopes:
-- POTENTIAL_LONG_TERM: facts, preferences, events, intentions, procedures, project context that may be useful in future conversations.
+- POTENTIAL_LONG_TERM: facts, preferences, events, upcoming deadlines/exams/appointments, intentions, procedures, project context that may be useful in future conversations.
 - TEMPORARY: transient remarks, momentary context, general questions.
 
 Scores (only for POTENTIAL_LONG_TERM, between 0.0 and 1.0):
@@ -92,6 +96,8 @@ Return valid JSON with an array of "extracted_memories":
       "memory_scope": "POTENTIAL_LONG_TERM",
       "long_term_beneficial": true,
       "is_intention": false,
+      "event_date": "YYYY-MM-DD or null",
+      "event_time": "optional time/period or null",
       "importance_score": 0.95,
       "persistence_score": 0.99,
       "usefulness_score": 0.95,
@@ -118,19 +124,152 @@ Return JSON only. Do not include markdown or explanations outside the JSON.
 """
 
 
+def get_local_time_context(now: datetime | None = None) -> dict[str, Any]:
+    """Return local wall-clock metadata for prompts, temporal parsing, and briefings."""
+    current = now or datetime.now().astimezone()
+    hour = current.hour
+    if 5 <= hour < 12:
+        day_period = "morning"
+    elif 12 <= hour < 17:
+        day_period = "afternoon"
+    elif 17 <= hour < 22:
+        day_period = "evening"
+    else:
+        day_period = "night"
+
+    return {
+        "date": current.strftime("%Y-%m-%d"),
+        "weekday": current.strftime("%A"),
+        "short_date": current.strftime("%a, %b %d").replace(" 0", " "),
+        "time_24h": current.strftime("%H:%M"),
+        "time_12h": current.strftime("%I:%M %p").lstrip("0"),
+        "day_period": day_period,
+        "readable": f"{current.strftime('%A, %B %d, %Y')} at {current.strftime('%I:%M %p').lstrip('0')}".replace(" 0", " "),
+        "iso": current.isoformat(),
+    }
+
+
+_WEEKDAY_MAP = {
+    "monday": 0, "mon": 0,
+    "tuesday": 1, "tue": 1, "tues": 1,
+    "wednesday": 2, "wed": 2,
+    "thursday": 3, "thu": 3, "thur": 3, "thurs": 3,
+    "friday": 4, "fri": 4,
+    "saturday": 5, "sat": 5,
+    "sunday": 6, "sun": 6,
+}
+
+
+def extract_temporal_metadata(text: str, now: datetime | None = None) -> dict[str, Any]:
+    """Resolve relative and clock time expressions in natural user text into ISO event metadata."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return {}
+
+    current = now or datetime.now().astimezone()
+    lower = cleaned.lower()
+
+    event_date: str | None = None
+    event_label: str | None = None
+    event_time: str | None = None
+
+    if re.search(r"\bday\s+after\s+tomorrow\b", lower):
+        target = current.date() + timedelta(days=2)
+        event_date = target.isoformat()
+        event_label = "day after tomorrow"
+    elif re.search(r"\b(?:tomorrow|tommorw|tommorow|tomorow|tmrw|tmw)\b", lower):
+        target = current.date() + timedelta(days=1)
+        event_date = target.isoformat()
+        event_label = "tomorrow"
+    elif re.search(r"\b(?:today|tonight|this evening|this afternoon|this morning)\b", lower):
+        event_date = current.date().isoformat()
+        if "tonight" in lower:
+            event_label = "tonight"
+            event_time = "tonight"
+        elif "this morning" in lower:
+            event_label = "today"
+            event_time = "morning"
+        elif "this afternoon" in lower:
+            event_label = "today"
+            event_time = "afternoon"
+        elif "this evening" in lower:
+            event_label = "today"
+            event_time = "evening"
+        else:
+            event_label = "today"
+    else:
+        in_days_match = re.search(r"\bin\s+(\d{1,2})\s+days?\b", lower)
+        if in_days_match:
+            days = int(in_days_match.group(1))
+            target = current.date() + timedelta(days=days)
+            event_date = target.isoformat()
+            event_label = f"in {days} day{'s' if days != 1 else ''}"
+        elif re.search(r"\bnext\s+week\b", lower):
+            target = current.date() + timedelta(days=7)
+            event_date = target.isoformat()
+            event_label = "next week"
+        else:
+            wd_match = re.search(
+                r"\b(?:(next|this|on)\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+                lower,
+            )
+            if wd_match and not re.search(r"\b(?:last|yesterday|ago)\b", lower):
+                modifier = (wd_match.group(1) or "").strip()
+                target_wd = _WEEKDAY_MAP[wd_match.group(2)]
+                delta = (target_wd - current.weekday()) % 7
+                if delta == 0 and modifier == "next":
+                    delta = 7
+                elif delta == 0:
+                    delta = 7 if current.hour >= 20 else 0
+                target = current.date() + timedelta(days=delta)
+                event_date = target.isoformat()
+                event_label = target.strftime("%A")
+
+    time_match = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", lower)
+    if time_match:
+        hour_str = time_match.group(1)
+        min_str = time_match.group(2) or "00"
+        ampm = time_match.group(3).upper()
+        event_time = f"{hour_str}:{min_str} {ampm}"
+    elif not event_time:
+        for period in ("morning", "afternoon", "evening", "night"):
+            if re.search(rf"\b{period}\b", lower):
+                event_time = period
+                break
+
+    if not event_date and not event_time:
+        return {}
+
+    return {
+        "event_date": event_date,
+        "event_time": event_time,
+        "event_label": event_label,
+        "is_time_sensitive": bool(event_date),
+    }
+
+
 def _get_client() -> ollama.Client:
     """Build an Ollama client from environment configuration."""
     return ollama.Client(host=OLLAMA_BASE_URL)
 
 
-def _build_messages(statement: str, recent_context: str | None = None) -> list[dict[str, str]]:
-    """Build the chat messages sent to Ollama."""
-    user_content = f'User statement:\n"{statement}"'
+def _build_messages(
+    statement: str,
+    recent_context: str | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, str]]:
+    """Build the chat messages sent to Ollama with current local time context."""
+    time_ctx = get_local_time_context(now)
+    user_content = (
+        f"Current local date & time: {time_ctx['readable']} (ISO date: {time_ctx['date']})\n\n"
+        f'User statement:\n"{statement}"'
+    )
     if recent_context:
         user_content = (
+            f"Current local date & time: {time_ctx['readable']} (ISO date: {time_ctx['date']})\n\n"
             "Recent conversation context:\n"
             f"{recent_context.strip()}\n\n"
-            f"{user_content}"
+            f'User statement:\n"{statement}"'
         )
 
     return [
@@ -318,6 +457,25 @@ def _validate_single_candidate(
     if norm_type not in VALID_MEMORY_TYPES:
         norm_type = "OTHER"
 
+    # Guard: favorites (including common typos like favro/favt/favromomos), likes, hobbies, and identity facts
+    # are SEMANTIC preferences, never To-Do intentions
+    pref_re = re.compile(
+        r"\b(?:fav[a-z]*|prefers?|likes?|loves?|dislikes?|enjoy[a-z]*|fond\s+of|obsessed\s+with|"
+        r"best\s+(?:friend|character|anime|food|movie|show|song|game|color|colour)|"
+        r"name\s+is|lives?\s+in|hobb(?:y|ies))\b",
+        re.IGNORECASE,
+    )
+    sched_re = re.compile(
+        r"\b(?:tomorrow|tommorw|tomorow|today|tonight|exam|test|quiz|deadline|meeting|interview|"
+        r"appointment|flight|train|trip|remind|plan\s+to|going\s+to|need\s+to|have\s+to|will\s+)\b",
+        re.IGNORECASE,
+    )
+    if pref_re.search(cand_text) and not sched_re.search(cand_text):
+        norm_type = "SEMANTIC"
+        is_intention = False
+        if category.lower() in {"future_intention", "goal", "upcoming_event", "general", "event", "task", "todo", "reminder"}:
+            category = "preferences"
+
     raw_scope = str(candidate.get("memory_scope") or "").strip().upper()
     if (
         raw_scope in ("TEMPORARY", "POTENTIAL_SHORT_TERM")
@@ -346,6 +504,18 @@ def _validate_single_candidate(
         "long_term_beneficial": long_term_beneficial,
         "reason": reason,
     }
+
+    raw_event_date = candidate.get("event_date")
+    if isinstance(raw_event_date, str) and re.match(r"^\d{4}-\d{2}-\d{2}$", raw_event_date.strip()):
+        normalized["event_date"] = raw_event_date.strip()
+        normalized["is_time_sensitive"] = True
+    raw_event_time = candidate.get("event_time")
+    if isinstance(raw_event_time, str) and raw_event_time.strip() and raw_event_time.strip().lower() != "null":
+        normalized["event_time"] = raw_event_time.strip()
+    if candidate.get("event_label"):
+        normalized["event_label"] = str(candidate["event_label"]).strip()
+    if candidate.get("is_time_sensitive"):
+        normalized["is_time_sensitive"] = True
 
     if memory_scope == "TEMPORARY":
         return normalized, ""
@@ -512,23 +682,33 @@ def _chat_json(messages: list[dict[str, str]]) -> Any:
     """
     Call Ollama using JSON response mode when supported.
 
-    Older Ollama clients may not accept the format argument, so a TypeError
-    falls back to a normal chat call while preserving the JSON-only prompt.
+    Uses tuned context/prediction caps and keep_alive so the local model stays
+    warm in memory across turns instead of cold-reloading.
     """
     client = _get_client()
+    opts = {"temperature": 0.0, "num_predict": 384, "num_ctx": 2048}
     try:
         return client.chat(
             model=OLLAMA_MODEL,
             messages=messages,
             format="json",
-            options={"temperature": 0.0, "num_predict": 2048},
+            options=opts,
+            keep_alive="15m",
         )
     except TypeError:
-        return client.chat(
-            model=OLLAMA_MODEL,
-            messages=messages,
-            options={"temperature": 0.0, "num_predict": 2048},
-        )
+        try:
+            return client.chat(
+                model=OLLAMA_MODEL,
+                messages=messages,
+                format="json",
+                options=opts,
+            )
+        except TypeError:
+            return client.chat(
+                model=OLLAMA_MODEL,
+                messages=messages,
+                options=opts,
+            )
 
 
 def _heuristic_semantic_fallback(statement: str) -> dict[str, Any]:
@@ -719,12 +899,53 @@ def analyze_memory(statement: str, recent_context: str | None = None) -> dict[st
             "reason": "Ollama returned invalid memory analysis JSON.",
         }
 
-    # Ensure candidate_text is populated with statement fallback if empty
+    # Ensure candidate_text and temporal metadata are populated reliably
+    statement_temporal = extract_temporal_metadata(text)
+    is_question_input = text.endswith("?") or bool(
+        re.match(r"^(?:what|when|where|who|why|how|do|did|does|can|could|would|should|is|are)\b", text.lower())
+    )
     for mem in validated.get("extracted_memories", []):
         if not mem.get("candidate_text"):
             mem["candidate_text"] = text
         if not mem.get("memory_text"):
             mem["memory_text"] = mem["candidate_text"]
+
+        cand_temporal = extract_temporal_metadata(mem["candidate_text"]) or statement_temporal
+        if cand_temporal and not is_question_input:
+            if not mem.get("event_date") and cand_temporal.get("event_date"):
+                mem["event_date"] = cand_temporal["event_date"]
+            if not mem.get("event_time") and cand_temporal.get("event_time"):
+                mem["event_time"] = cand_temporal["event_time"]
+            if not mem.get("event_label") and cand_temporal.get("event_label"):
+                mem["event_label"] = cand_temporal["event_label"]
+            if mem.get("event_date"):
+                mem["is_time_sensitive"] = True
+                # Preserve upcoming events/commitments so temporary filter doesn't drop an exam/meeting tomorrow
+                if mem.get("memory_scope") == "TEMPORARY":
+                    mem["memory_type"] = "EPISODIC"
+                    mem["category"] = "upcoming_event"
+                    mem["sub_type"] = "scheduled_event"
+                    mem["memory_scope"] = "POTENTIAL_LONG_TERM"
+                    mem["long_term_beneficial"] = True
+                    mem["is_intention"] = True
+                    mem["importance_score"] = max(float(mem.get("importance_score") or 0.85), 0.85)
+                    mem["persistence_score"] = max(float(mem.get("persistence_score") or 0.78), 0.78)
+                    mem["usefulness_score"] = max(float(mem.get("usefulness_score") or 0.92), 0.92)
+                if "event_date" not in validated:
+                    validated["event_date"] = mem["event_date"]
+                    validated["is_time_sensitive"] = True
+                    if mem.get("event_time"):
+                        validated["event_time"] = mem["event_time"]
+                    if mem.get("event_label"):
+                        validated["event_label"] = mem["event_label"]
+                    validated["memory_type"] = mem["memory_type"]
+                    validated["memory_scope"] = mem["memory_scope"]
+                    validated["long_term_beneficial"] = mem["long_term_beneficial"]
+                    validated["category"] = mem.get("category", "upcoming_event")
+                    validated["is_intention"] = mem.get("is_intention", True)
+                    for sc in ("importance_score", "persistence_score", "usefulness_score"):
+                        if sc in mem:
+                            validated[sc] = mem[sc]
 
     return {
         "success": True,
@@ -822,34 +1043,309 @@ def check_ollama_connection() -> dict[str, Any]:
         }
 
 
+def get_active_model() -> str:
+    """Return the currently active Ollama model name."""
+    return OLLAMA_MODEL
+
+
+def set_active_model(model_name: str, persist_env: bool = True) -> str:
+    """Switch the active Ollama model at runtime and optionally persist it to .env."""
+    global OLLAMA_MODEL
+    cleaned = (model_name or "").strip()
+    if not cleaned:
+        raise ValueError("Model name cannot be empty.")
+
+    OLLAMA_MODEL = cleaned
+    os.environ["OLLAMA_MODEL"] = cleaned
+
+    if persist_env:
+        env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
+        try:
+            lines: list[str] = []
+            replaced = False
+            if os.path.exists(env_path):
+                with open(env_path, "r", encoding="utf-8") as fh:
+                    for line in fh.readlines():
+                        if re.match(r"^\s*OLLAMA_MODEL\s*=", line):
+                            lines.append(f"OLLAMA_MODEL={cleaned}\n")
+                            replaced = True
+                        else:
+                            lines.append(line)
+            if not replaced:
+                lines.append(f"OLLAMA_MODEL={cleaned}\n")
+            with open(env_path, "w", encoding="utf-8") as fh:
+                fh.writelines(lines)
+        except Exception as exc:
+            logger.debug("Could not persist OLLAMA_MODEL to .env: %s", exc)
+
+    return OLLAMA_MODEL
+
+
 def _format_direct_memory_response(
     question: str,
     mem_type: str,
     category_str: str,
     is_stored: bool,
 ) -> str:
-    """Format a clean, concise memory response focusing strictly on input, memory type, and category."""
+    """Format a clean, concise fallback response without verbose temporary-storage boilerplate."""
     clean_input = question.strip().strip('"').strip("'")
     if is_stored:
-        return f'Recorded "{clean_input}" into Persistent Long-Term Memory as {mem_type} memory (Category: {category_str}).'
-    return f'Noted "{clean_input}" as {mem_type} Memory (Category: {category_str}) in temporary session context.'
+        return f'Got it — memory updated with "{clean_input}".'
+    return "Hey! How can I help you today?"
+
+
+_GREETING_SET = {
+    "", "hi", "hii", "hiii", "hello", "hey", "heyy", "yo", "sup",
+    "ok", "okay", "k", "thanks", "thank you", "thx", "bye", "good morning",
+    "good afternoon", "good evening", "good night",
+}
+
+
+_TOPIC_TYPOS = {
+    "phtosynthesis": "photosynthesis",
+    "tommorw": "tomorrow",
+    "tommorow": "tomorrow",
+    "tomorow": "tomorrow",
+    "cooding": "coding",
+    "favoritecooding": "favorite coding",
+    "explainme": "explain",
+    "hav": "have",
+    "wanna": "want to",
+    "fav": "favorite",
+}
+
+_TOPIC_STOPWORDS = {
+    "a", "an", "the", "my", "me", "i", "im", "i'm", "you", "your", "we", "our", "user", "users", "user's",
+    "is", "am", "are", "was", "were", "be", "been", "to", "for", "of", "in", "on", "at", "by", "from", "with",
+    "about", "that", "this", "these", "those", "and", "or", "but", "so", "if", "as", "into", "it", "its",
+    "do", "does", "did", "can", "could", "would", "should", "will", "shall", "may", "might",
+    "please", "yes", "no", "ok", "okay", "hey", "hi", "hello", "yo",
+    "tell", "know", "remember", "note", "ask", "explain", "describe", "help", "teach", "show", "give", "list", "all",
+    "want", "wants", "need", "needs", "have", "has", "had", "like", "likes", "love", "loves",
+    "prefer", "prefers", "favorite", "favourite", "name", "call", "called", "live", "lives", "living",
+    "study", "studying", "learn", "learning", "plan", "planning", "goal", "goals",
+    "today", "tomorrow", "tonight", "yesterday", "right", "now", "just", "very", "more", "elaborate", "answer",
+}
+
+
+def _normalize_topic_words(text: str) -> list[str]:
+    cleaned = text.lower()
+    for wrong, right in _TOPIC_TYPOS.items():
+        cleaned = re.sub(rf"\b{re.escape(wrong)}\b", right, cleaned)
+    tokens = re.findall(r"[a-zA-Z0-9]+", cleaned)
+    meaningful = [t for t in tokens if t not in _TOPIC_STOPWORDS and len(t) > 1]
+    if not meaningful:
+        meaningful = [t for t in tokens if len(t) > 1]
+    return meaningful
+
+
+def _format_one_or_two_words(tokens: list[str], fallback: str = "Topic") -> str:
+    if not tokens:
+        return fallback
+    acronyms = {"ai", "ml", "cs", "db", "api", "ui", "ux", "sql", "gate", "pdf", "id"}
+    picked = tokens[:2]
+    formatted = [
+        w.upper() if w.lower() in acronyms else ("NumPy" if w.lower() == "numpy" else ("FastAPI" if w.lower() == "fastapi" else w.capitalize()))
+        for w in picked
+    ]
+    return " ".join(formatted)
+
+
+def generate_conversation_title(
+    user_message: str,
+    assistant_response: str | None = None,
+) -> str:
+    """Generate a strict 1-2 word ChatGPT-style topic label from user text."""
+    raw = re.sub(r"\s+", " ", (user_message or "").strip())
+    if not raw:
+        return "New Conversation"
+
+    lower = raw.lower().strip(" ?!.,;:\"'")
+    if lower in _GREETING_SET or len(lower) <= 2:
+        return "New Conversation"
+
+    # High-signal 1-2 word topic titles
+    if re.search(r"\b(?:gate)\b", lower):
+        return "GATE Exam"
+    if re.search(r"\b(?:exam|test|quiz|midterm|final|viva)\b", lower):
+        return "Exam Prep"
+    if re.search(r"\b(?:interview|screening)\b", lower):
+        return "Interview Prep"
+    if re.search(r"\b(?:meeting|standup|sync|presentation)\b", lower):
+        return "Meeting Prep"
+    if re.search(r"\b(?:flight|trip|travel|train|bus|vacation|docs|documents|checklist)\b", lower):
+        return "Travel Docs"
+    if re.search(r"\b(?:deadline|assignment|homework|submission)\b", lower):
+        return "Deadlines"
+    if re.search(r"\b(?:doctor|dentist|appointment|hospital|clinic)\b", lower):
+        return "Appointment"
+    if re.search(r"\b(?:do you know my|what do you remember|who am i|about me|my memories)\b", lower):
+        return "Profile Recall"
+
+    tokens = _normalize_topic_words(lower)
+    return _format_one_or_two_words(tokens, fallback="Chat Topic")
+
+
+def suggest_followup_actions(
+    question: str = "",
+    memories: list[dict[str, Any]] | None = None,
+    assistant_context: dict[str, Any] | None = None,
+    processing: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Build helpful, practical assistant action options relevant to upcoming events & context."""
+    memories = memories or []
+    ctx = assistant_context or {}
+    upcoming = ctx.get("upcoming_events") or []
+
+    combined_texts = [question or ""]
+    for item in upcoming[:4]:
+        combined_texts.append(str(item.get("memory_text") or item.get("text") or ""))
+    for item in memories[:5]:
+        combined_texts.append(str(item.get("memory_text") or item.get("memory") or ""))
+    blob = " ".join(combined_texts).lower()
+
+    if re.search(r"\b(?:exam|test|quiz|midterm|final|viva|gate)\b", blob):
+        return [
+            {
+                "label": "Quick topic review",
+                "prompt": "Help me do a focused quick review of the most important concepts for my exam.",
+            },
+            {
+                "label": "Docs & essentials before leaving",
+                "prompt": "List all necessary documents, ID, stationery, and items I should check and pack before leaving the house for my exam.",
+            },
+            {
+                "label": "Quiz me (5 questions)",
+                "prompt": "Ask me 5 quick practice questions to test my readiness.",
+            },
+            {
+                "label": "Tonight's prep & morning plan",
+                "prompt": "Help me plan tonight's final revision, sleep, and morning routine before heading out.",
+            },
+        ]
+
+    if re.search(r"\b(?:interview|viva|presentation)\b", blob):
+        return [
+            {
+                "label": "Review key talking points",
+                "prompt": "Help me review and sharpen my main talking points and introductions.",
+            },
+            {
+                "label": "Docs & setup checklist",
+                "prompt": "Check what documents, resume copies, links, or essentials I should prepare before it starts.",
+            },
+            {
+                "label": "Mock practice questions",
+                "prompt": "Ask me 3 realistic practice questions I might be asked.",
+            },
+        ]
+
+    if re.search(r"\b(?:flight|train|trip|travel|bus)\b", blob):
+        return [
+            {
+                "label": "Docs & packing checklist",
+                "prompt": "Make a checklist of tickets, ID documents, chargers, and essentials to check before leaving home.",
+            },
+            {
+                "label": "Departure timeline",
+                "prompt": "Help me plan when to leave home and double-check travel timing.",
+            },
+        ]
+
+    if re.search(r"\b(?:meeting|appointment|doctor|dentist|deadline|assignment|submission)\b", blob):
+        return [
+            {
+                "label": "Review agenda & prep",
+                "prompt": "Help me review what I need to prepare and bring for my upcoming schedule.",
+            },
+            {
+                "label": "Checklist before leaving",
+                "prompt": "Give me a quick checklist of necessary documents and things to carry before leaving home.",
+            },
+        ]
+
+    # Personalized default options grounded in profile
+    user_name = ctx.get("user_name")
+    if user_name:
+        return [
+            {
+                "label": "What's on my schedule?",
+                "prompt": "What upcoming tasks, goals, or reminders do you know about for me right now?",
+            },
+            {
+                "label": "Plan my day",
+                "prompt": "Knowing my background and current goals, help me prioritize what I should focus on next.",
+            },
+            {
+                "label": "What do you know about me?",
+                "prompt": "Summarize what you understand about me, my preferences, and my goals so far.",
+            },
+        ]
+
+    return [
+        {
+            "label": "Tell MASH about your schedule",
+            "prompt": "I want to tell you about an upcoming event or goal so you can help me stay prepared.",
+        },
+        {
+            "label": "Save a preference",
+            "prompt": "Remember my preferences so you can tailor suggestions to me.",
+        },
+        {
+            "label": "What do you remember?",
+            "prompt": "What do you know about me so far?",
+        },
+    ]
+
+
+def _sanitize_time_greeting(text: str, day_period: str) -> str:
+    """Prevent small local LLMs from emitting 'Good morning' at night or evening."""
+    if not text:
+        return text
+    if day_period in ("evening", "night"):
+        text = re.sub(r"\bGood\s+(?:morning|afternoon)\b", "Good evening", text)
+        text = re.sub(r"\bgood\s+(?:morning|afternoon)\b", "good evening", text)
+    elif day_period == "afternoon":
+        text = re.sub(r"\bGood\s+morning\b", "Good afternoon", text)
+        text = re.sub(r"\bgood\s+morning\b", "good afternoon", text)
+    elif day_period == "morning":
+        text = re.sub(r"\bGood\s+(?:evening|night)\b", "Good morning", text)
+        text = re.sub(r"\bgood\s+(?:evening|night)\b", "good morning", text)
+    return text
+
+
+def _call_chat_with_options(client: Any, messages: list[dict[str, Any]]) -> Any:
+    """Invoke Ollama chat with warm keep_alive & bounded generation, falling back for mocks/older clients."""
+    opts = {"temperature": 0.35, "num_predict": 420, "num_ctx": 3072}
+    try:
+        return client.chat(
+            model=OLLAMA_MODEL,
+            messages=messages,
+            options=opts,
+            keep_alive="15m",
+        )
+    except TypeError:
+        return client.chat(model=OLLAMA_MODEL, messages=messages)
 
 
 def generate_baby_response(
     question: str,
     memories: list[dict[str, Any]] | None = None,
     memory_processing: dict[str, Any] | None = None,
+    history: list[dict[str, str]] | None = None,
+    assistant_context: dict[str, Any] | None = None,
+    images: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Generate a concise MASH response focused strictly on the input, memory type, and category.
-
-    Eliminates extraneous disclaimers, apologies, and off-topic context.
-    """
+    """Generate a fast, natural, time-aware Personal Assistant MASH response grounded in memories & history."""
     memories = memories or []
     proc = memory_processing or {}
+    ctx = assistant_context if isinstance(assistant_context, dict) else {}
+    time_ctx = ctx.get("time_context") or get_local_time_context()
+    day_period = str(time_ctx.get("day_period") or "day").lower()
 
     mem_type = (proc.get("memory_type") or "TEMPORARY").upper()
     decision = (proc.get("decision") or ("LONG_TERM" if proc.get("stored") else "TEMPORARY")).upper()
-    is_stored = proc.get("stored", False) or decision == "LONG_TERM"
+    is_stored = bool(proc.get("stored", False) or decision == "LONG_TERM")
 
     categories: list[str] = []
     if proc.get("category"):
@@ -859,55 +1355,234 @@ def generate_baby_response(
         if cat and cat not in categories:
             categories.append(str(cat))
     category_str = ", ".join(categories) if categories else (proc.get("sub_type") or "chit_chat")
-    storage_desc = "Stored in Persistent Long-Term Memory" if is_stored else "Temporary session context (not permanently stored)"
+
+    upcoming_events = ctx.get("upcoming_events") or []
+    profile_facts = ctx.get("profile_facts") or []
+
+    seen_texts: set[str] = set()
+    upcoming_lines: list[str] = []
+    for ev in upcoming_events[:5]:
+        ev_text = str(ev.get("memory_text") or ev.get("text") or "").strip()
+        if not ev_text:
+            continue
+        seen_texts.add(ev_text.lower())
+        badge = ev.get("timing_badge") or ev.get("event_date") or "UPCOMING"
+        ev_time = f" ({ev['event_time']})" if ev.get("event_time") else ""
+        upcoming_lines.append(f"- [{badge}{ev_time}] {ev_text}")
+
+    profile_lines: list[str] = []
+    for pf in profile_facts[:6]:
+        pf_text = str(pf.get("memory_text") or pf.get("text") or "").strip()
+        if pf_text and pf_text.lower() not in seen_texts:
+            seen_texts.add(pf_text.lower())
+            profile_lines.append(f"- {pf_text}")
 
     context_lines: list[str] = []
-    for memory in memories[:5]:
+    for memory in memories[:6]:
         m_t = memory.get("memory_type") or "MEMORY"
         m_c = memory.get("category") or "general"
-        m_text = memory.get("memory_text") or memory.get("memory") or ""
-        if m_text:
-            context_lines.append(f"- [{m_t}] (Category: {m_c}) {m_text}")
+        m_text = str(memory.get("memory_text") or memory.get("memory") or "").strip()
+        if m_text and m_text.lower() not in seen_texts:
+            seen_texts.add(m_text.lower())
+            ev_date = memory.get("event_date")
+            date_tag = f" [date: {ev_date}]" if ev_date else ""
+            context_lines.append(f"- [{m_t}] ({m_c}){date_tag} {m_text}")
 
-    system_prompt = (
-        "You are MASH, an intelligent AI Memory Studio assistant.\n"
-        "Your role is to respond directly to the user, strictly focusing on the given input, its classified memory type, and its category.\n\n"
-        "STRICT INSTRUCTIONS:\n"
-        "1. DO NOT TELL EXTRA: Never give disclaimers, apologies, or excuses about missing context. "
-        "Never say 'I don't have relevant memory context', 'My knowledge is focused on...', or discuss unrelated topics.\n"
-        "2. Keep your response concise, clear, and direct (1 to 2 sentences maximum).\n"
-        "3. When the user provides input or a statement:\n"
-        "   - Acknowledge the input directly.\n"
-        "   - Explicitly mention its Memory Type (e.g., TEMPORARY, SEMANTIC, EPISODIC, PROCEDURAL) and Category.\n"
-        "   - Clearly note whether it is stored in persistent memory or kept as temporary session context.\n"
-        "4. When the user asks a question:\n"
-        "   - Answer directly using relevant recalled memories if available, noting the memory type and category.\n"
-        "   - If no relevant memory exists, reply simply in one short sentence: 'I don't have that recorded in your memories yet.'\n"
+    user_name = ctx.get("user_name")
+    name_note = f"The user's name is {user_name}." if user_name else "You do not know the user's name yet unless listed below."
+
+    greeting_guard = (
+        "It is currently evening/night — NEVER say 'Good morning' or 'Good afternoon'; just say 'Hi' or 'Hey'."
+        if day_period in ("evening", "night")
+        else f"Current period is {day_period} — do NOT use a mismatched greeting like 'Good morning' in the afternoon/night."
     )
 
-    if proc:
+    system_prompt = (
+        "You are MASH, a concise, intelligent Personal AI Assistant with persistent memory.\n"
+        f"Silent Background Clock (DO NOT mention or recite the date/time unless the user explicitly asks for it): "
+        f"{time_ctx.get('readable')} | ISO {time_ctx.get('date')} | Period: {day_period}.\n"
+        f"{name_note}\n\n"
+        "STRICT INSTRUCTIONS:\n"
+        "1. Be direct, natural, and concise (1 to 3 clear sentences unless the user asks for detail or file/folder analysis).\n"
+        "2. NEVER state or repeat the current time or date unless the user specifically asks what time or date it is.\n"
+        f"3. {greeting_guard}\n"
+        "4. NEVER mention 'temporary memory', 'temporary session context', 'not permanently stored', or scoring internals.\n"
+        "5. If the user shares an upcoming event or deadline (e.g., exam tomorrow, interview, trip, deadline), confirm it clearly and proactively suggest 2-3 practical next steps (like a quick review or checking needed documents before leaving).\n"
+        "6. When answering questions about stored facts, files, or folders, answer accurately from the context provided. If a detail is genuinely missing, say 'I don't have that recorded yet.'\n"
+    )
+
+    if proc and is_stored:
+        saved_date_note = f" | Scheduled for: {proc['event_date']}" if proc.get("event_date") else ""
         system_prompt += (
-            f"\nCurrent Input Memory Classification:\n"
-            f"- Given Input: \"{question}\"\n"
-            f"- Memory Type: {mem_type}\n"
-            f"- Category: {category_str}\n"
-            f"- Storage Status: {storage_desc}\n"
+            f"\nNew Long-Term Memory Saved From This Message:\n"
+            f"- Memory Type: {mem_type} ({category_str}){saved_date_note}\n"
         )
 
+    if profile_lines:
+        system_prompt += "\nKnown User Profile & Preferences:\n" + "\n".join(profile_lines) + "\n"
+
+    if upcoming_lines:
+        system_prompt += "\nUpcoming & Time-Sensitive Reminders (Relative To Today):\n" + "\n".join(upcoming_lines) + "\n"
+
     if context_lines:
-        system_prompt += f"\nRelevant Stored Memories From Vault:\n" + "\n".join(context_lines) + "\n"
+        system_prompt += "\nRelevant Stored Memories From Vault:\n" + "\n".join(context_lines) + "\n"
 
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": question},
-    ]
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    if history:
+        for turn in history[-6:]:
+            role = turn.get("role")
+            content = (turn.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
 
+    user_msg: dict[str, Any] = {"role": "user", "content": question}
+    if images:
+        user_msg["images"] = images
+    messages.append(user_msg)
+
+    suggested_actions = suggest_followup_actions(
+        question=question,
+        memories=memories,
+        assistant_context=ctx,
+        processing=proc,
+    )
+
+    vision_fallback_note = ""
     try:
-        response = _get_client().chat(model=OLLAMA_MODEL, messages=messages)
+        client = _get_client()
+        try:
+            response = _call_chat_with_options(client, messages)
+        except Exception as img_exc:
+            if images and any(tok in str(img_exc).lower() for tok in ("multimodal", "vision", "image", "400")):
+                # Active Ollama model is text-only; retry cleanly with metadata text only
+                fallback_msgs = [dict(m) for m in messages]
+                fallback_msgs[-1] = {"role": "user", "content": question}
+                response = _call_chat_with_options(client, fallback_msgs)
+                vision_fallback_note = (
+                    f"\n\n*(Note: Active model `{OLLAMA_MODEL}` is text-only and cannot read raw image pixels yet — "
+                    "pull/select a vision model such as `llama3.2-vision` or `llava` in Settings for full visual inspection.)*"
+                )
+            else:
+                raise
+
         answer = _read_response_content(response).strip()
         if not answer:
             answer = _format_direct_memory_response(question, mem_type, category_str, is_stored)
-        return {"success": True, "response": answer, "error": ""}
+        answer = _sanitize_time_greeting(answer, day_period) + vision_fallback_note
+        return {
+            "success": True,
+            "response": answer,
+            "error": "",
+            "suggested_actions": suggested_actions,
+        }
     except Exception as exc:
         logger.error("Ollama chat failed: %s", exc)
         return {"success": False, "response": "", "error": str(exc)}
+
+
+def _build_fallback_memory_description(
+    memory_text: str,
+    category: str = "",
+    memory_type: str = "",
+    topic: str = "",
+    related_labels: list[str] | None = None,
+) -> str:
+    """Build a crisp deterministic 1-2 sentence description when Ollama is unavailable."""
+    clean = re.sub(r"\s+", " ", (memory_text or "").strip())
+    if not clean:
+        return "Stored memory node with no text details available."
+
+    kind_map = {
+        "SEMANTIC": "long-term fact or preference",
+        "EPISODIC": "event or experience",
+        "PROCEDURAL": "step-by-step workflow or rule",
+        "TEMPORARY": "short-term note",
+    }
+    kind_desc = kind_map.get((memory_type or "").strip().upper(), "stored memory")
+    area = (topic or category or "general context").replace("_", " ").strip()
+
+    sentence1 = clean if clean.endswith((".", "!", "?")) else f"{clean}."
+    sentence2 = f"Tracked as a {kind_desc} under {area}"
+    rel_clean = [str(r).strip() for r in (related_labels or []) if str(r).strip()][:2]
+    if rel_clean:
+        sentence2 += f", related to {', '.join(rel_clean)}"
+    sentence2 += "."
+    return f"{sentence1} {sentence2}"
+
+
+def generate_memory_description(
+    memory_text: str,
+    category: str = "",
+    memory_type: str = "",
+    topic: str = "",
+    related_labels: list[str] | None = None,
+) -> str:
+    """
+    Generate a concise 1-2 sentence description explaining what the memory topic
+    is and how it relates to the user's stored context. Falls back cleanly offline.
+    """
+    clean = re.sub(r"\s+", " ", (memory_text or "").strip())
+    if not clean:
+        return "Stored memory node with no text details available."
+
+    rel_text = ", ".join(str(r).strip() for r in (related_labels or []) if str(r).strip()[:80])
+    prompt_user = (
+        f"Memory statement: {clean}\n"
+        f"Topic domain: {topic or category or 'General'}\n"
+        f"Memory type: {(memory_type or 'SEMANTIC').upper()}\n"
+    )
+    if rel_text:
+        prompt_user += f"Connected memories: {rel_text}\n"
+    prompt_user += (
+        "\nWrite a clear, informative 1-2 sentence short description about what this thing/subject is "
+        "and what it represents in the user's memory. Plain text only, max 45 words, no bullet points."
+    )
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You write concise, helpful 1-2 sentence encyclopedia/context descriptions for nodes in a "
+                "personal memory graph. Explain briefly what the named subject/entity/task is, plus its role "
+                "for the user. Keep it under 45 words, plain text, no markdown."
+            ),
+        },
+        {"role": "user", "content": prompt_user},
+    ]
+
+    try:
+        client = _get_client()
+        opts = {"temperature": 0.2, "num_predict": 110, "num_ctx": 1536}
+        try:
+            response = client.chat(
+                model=OLLAMA_MODEL,
+                messages=messages,
+                options=opts,
+                keep_alive="15m",
+                think=False,
+            )
+        except TypeError:
+            try:
+                response = client.chat(
+                    model=OLLAMA_MODEL,
+                    messages=messages,
+                    options=opts,
+                    keep_alive="15m",
+                )
+            except TypeError:
+                response = client.chat(model=OLLAMA_MODEL, messages=messages)
+
+        desc = _read_response_content(response).strip()
+        desc = re.sub(r"\s+", " ", desc).strip(' "\'')
+        if desc and len(desc) >= 12:
+            return desc
+    except Exception as exc:
+        logger.debug("Falling back for memory description: %s", exc)
+
+    return _build_fallback_memory_description(
+        memory_text=clean,
+        category=category,
+        memory_type=memory_type,
+        topic=topic,
+        related_labels=related_labels,
+    )

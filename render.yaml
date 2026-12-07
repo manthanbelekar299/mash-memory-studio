@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: mash-memory-studio
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DATABASE
+        value: agentic_memory
+      - key: OLLAMA_HOST
+        sync: false
+      - key: OLLAMA_MODEL
+        value: llama3.2:latest
+      - key: CORS_ORIGINS
+        value: "*"
+      - key: LOCAL_DB_FALLBACK
+        value: "true"

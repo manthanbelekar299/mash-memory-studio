@@ -37,7 +37,7 @@ import logging
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from bson import ObjectId
@@ -175,7 +175,7 @@ class MemoryDatabase:
             return
 
         is_local = "localhost" in self._uri.lower() or "127.0.0.1" in self._uri.lower()
-        timeout_ms = 400 if (unpatched_client and is_local) else 2000
+        timeout_ms = 400 if (unpatched_client and is_local) else 5000
 
         try:
             self._client = MongoClient(
@@ -624,20 +624,32 @@ class MemoryDatabase:
         return str(result.inserted_id)
 
     def get_conversations(self, user_id: str = "default_user", limit: int = 50) -> list[dict]:
-        """Retrieve conversation sessions for a user."""
+        """Retrieve non-empty conversation sessions for a user."""
         self._require_connection()
         col = self._conversations_collection
         if col is None and self._client is not None:
             col = self._client[self._db_name]["conversations"]
         if col is None:
             return []
+        msg_col = self._messages_collection
+        if msg_col is None and self._client is not None:
+            msg_col = self._client[self._db_name]["messages"]
         try:
             query = {"user_id": user_id} if user_id else {}
-            cursor = col.find(query).sort("updated_at", DESCENDING).limit(limit)
+            cursor = col.find(query).sort("updated_at", DESCENDING).limit(limit * 2)
             docs = []
             for doc in cursor:
-                doc["_id"] = str(doc["_id"])
+                cid = str(doc["_id"])
+                if msg_col is not None:
+                    try:
+                        if msg_col.find_one({"conversation_id": cid}) is None:
+                            continue
+                    except Exception:
+                        pass
+                doc["_id"] = cid
                 docs.append(doc)
+                if len(docs) >= limit:
+                    break
             return docs
         except Exception as exc:
             logger.error("Error getting conversations: %s", exc)
@@ -670,13 +682,85 @@ class MemoryDatabase:
         result = col.insert_one(doc)
         if self._conversations_collection is not None:
             try:
-                self._conversations_collection.update_one(
-                    {"_id": ObjectId(conversation_id)},
-                    {"$set": {"updated_at": now}}
+                from ai.ollama_client import generate_conversation_title
+
+                update_fields: dict = {"updated_at": now}
+                filt = (
+                    {"_id": ObjectId(conversation_id)}
+                    if ObjectId.is_valid(conversation_id)
+                    else {"_id": conversation_id}
                 )
+                if role == "user":
+                    existing = self._conversations_collection.find_one(filt)
+                    cur_title = str((existing or {}).get("title") or "").strip().lower()
+                    greetings = {
+                        "", "new conversation", "untitled chat",
+                        "hi", "hii", "hello", "hey", "heyy", "yo",
+                        "ok", "okay", "thanks", "thank you",
+                    }
+                    cleaned = (content or "").strip()
+                    if cur_title in greetings and cleaned.lower() not in greetings and len(cleaned) > 2:
+                        smart_title = generate_conversation_title(cleaned)
+                        if smart_title and smart_title.lower() != "new conversation":
+                            update_fields["title"] = smart_title
+                self._conversations_collection.update_one(filt, {"$set": update_fields})
             except Exception:
                 pass
         return str(result.inserted_id)
+
+    def update_conversation_title(self, conversation_id: str, title: str) -> Optional[dict]:
+        """Rename a conversation and return the updated document."""
+        self._require_connection()
+        conv_col = self._conversations_collection
+        if conv_col is None and self._client is not None:
+            conv_col = self._client[self._db_name]["conversations"]
+        if conv_col is None or not conversation_id:
+            return None
+
+        cleaned = (title or "").strip()[:120]
+        if not cleaned:
+            return None
+
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            filt = (
+                {"_id": ObjectId(conversation_id)}
+                if ObjectId.is_valid(conversation_id)
+                else {"_id": conversation_id}
+            )
+            conv_col.update_one(filt, {"$set": {"title": cleaned, "updated_at": now}})
+            doc = conv_col.find_one(filt)
+            if isinstance(doc, dict):
+                doc["_id"] = str(doc["_id"])
+                return doc
+        except Exception as exc:
+            logger.error("Error renaming conversation %s: %s", conversation_id, exc)
+        return None
+
+    def delete_conversation(self, conversation_id: str) -> bool:
+        """Delete a conversation and all its messages."""
+        self._require_connection()
+        conv_col = self._conversations_collection
+        if conv_col is None and self._client is not None:
+            conv_col = self._client[self._db_name]["conversations"]
+        msg_col = self._messages_collection
+        if msg_col is None and self._client is not None:
+            msg_col = self._client[self._db_name]["messages"]
+
+        deleted = False
+        if conv_col is not None:
+            try:
+                filt = {"_id": ObjectId(conversation_id)} if ObjectId.is_valid(conversation_id) else {"_id": conversation_id}
+                res = conv_col.delete_one(filt)
+                deleted = res.deleted_count > 0
+            except Exception as exc:
+                logger.error("Error deleting conversation: %s", exc)
+        if msg_col is not None:
+            try:
+                msg_col.delete_many({"conversation_id": str(conversation_id)})
+            except Exception:
+                pass
+        return deleted
 
     def get_messages(self, conversation_id: str, limit: int = 100) -> list[dict]:
         """Retrieve ordered chat messages for a conversation."""
@@ -761,21 +845,129 @@ class MemoryDatabase:
             logger.error("Failed to insert memory: %s", exc)
             raise
 
+    @staticmethod
+    def _format_time_span(seconds: float) -> str:
+        """Format a duration in seconds into concise human text (e.g. '24 hrs', '2 days')."""
+        secs = max(0, int(round(abs(seconds))))
+        if secs < 60:
+            return "just now"
+        mins = secs // 60
+        if mins < 60:
+            return f"{mins} min" if mins == 1 else f"{mins} mins"
+        hours = secs / 3600.0
+        if hours < 48:
+            hrs_int = max(1, int(round(hours)))
+            return "1 hr" if hrs_int == 1 else f"{hrs_int} hrs"
+        days = int(secs // 86400)
+        rem_hrs = int(round((secs % 86400) / 3600.0))
+        if days <= 7 and rem_hrs > 0:
+            return f"{days}d {rem_hrs}h"
+        return "1 day" if days == 1 else f"{days} days"
+
+    @classmethod
+    def _compute_temporal_span(
+        cls,
+        created_at_raw: Optional[object],
+        event_date_str: Optional[str] = None,
+        event_time_str: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> dict:
+        """Compute 'Set X ago' and forward countdown (e.g. '24 hrs left') for a memory."""
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+
+        created_dt: Optional[datetime] = None
+        if isinstance(created_at_raw, datetime):
+            created_dt = created_at_raw if created_at_raw.tzinfo is not None else created_at_raw.replace(tzinfo=current.tzinfo)
+        elif isinstance(created_at_raw, str) and created_at_raw.strip():
+            try:
+                parsed = datetime.fromisoformat(created_at_raw.strip().replace("Z", "+00:00"))
+                created_dt = parsed.astimezone(current.tzinfo) if parsed.tzinfo is not None else parsed.replace(tzinfo=current.tzinfo)
+            except Exception:
+                created_dt = None
+
+        set_ago_label = "Set recently"
+        if created_dt is not None:
+            elapsed = (current - created_dt).total_seconds()
+            if elapsed < 60:
+                set_ago_label = "Set just now"
+            else:
+                set_ago_label = f"Set {cls._format_time_span(elapsed)} ago"
+
+        time_left_label = ""
+        if isinstance(event_date_str, str) and re.match(r"^\d{4}-\d{2}-\d{2}$", event_date_str.strip()):
+            try:
+                ev_d = date.fromisoformat(event_date_str.strip())
+                target_hour, target_min = current.hour, current.minute
+                if isinstance(event_time_str, str) and event_time_str.strip():
+                    et = event_time_str.strip().lower()
+                    m_hm = re.match(r"^(\d{1,2}):(\d{2})$", et)
+                    if m_hm:
+                        target_hour = max(0, min(23, int(m_hm.group(1))))
+                        target_min = max(0, min(59, int(m_hm.group(2))))
+                    elif "morning" in et:
+                        target_hour, target_min = 9, 0
+                    elif "afternoon" in et:
+                        target_hour, target_min = 14, 0
+                    elif "evening" in et:
+                        target_hour, target_min = 18, 0
+                    elif "night" in et:
+                        target_hour, target_min = 20, 0
+                elif created_dt is not None:
+                    local_created = created_dt.astimezone(current.tzinfo)
+                    target_hour, target_min = local_created.hour, local_created.minute
+
+                target_dt = datetime(ev_d.year, ev_d.month, ev_d.day, target_hour, target_min, tzinfo=current.tzinfo)
+                diff = (target_dt - current).total_seconds()
+                if diff >= 60:
+                    time_left_label = f"{cls._format_time_span(diff)} left"
+                elif diff >= 0:
+                    time_left_label = "Due now"
+                else:
+                    time_left_label = f"Passed {cls._format_time_span(abs(diff))} ago"
+            except Exception:
+                pass
+
+        return {
+            "set_ago_label": set_ago_label,
+            "time_left_label": time_left_label,
+        }
+
     def get_graph(self, limit: int = 250) -> dict:
         """Build a graph solely from persisted memories and relationships."""
+        from ai.ollama_client import extract_temporal_metadata
+
         self._require_connection()
         memories = self.get_all_memories(limit=limit)
+        now_local = datetime.now().astimezone()
         nodes = []
         edges = []
         node_ids = set()
         for memory in memories:
             memory_id = memory["_id"]
             node_ids.add(memory_id)
+            mem_text = memory.get("memory_text", "")[:120]
+            ev_date = memory.get("event_date")
+            ev_time = memory.get("event_time")
+            if not ev_date and re.search(r"\b(?:tomorrow|tommorw|tomorow|today|tonight|exam|test|deadline|meeting|interview)\b", mem_text, re.I):
+                inferred = extract_temporal_metadata(mem_text, now=now_local)
+                ev_date = inferred.get("event_date")
+                ev_time = ev_time or inferred.get("event_time")
+            span = self._compute_temporal_span(memory.get("created_at"), ev_date, ev_time, now=now_local)
             nodes.append({
                 "id": memory_id,
-                "label": memory.get("memory_text", "")[:80],
+                "label": mem_text,
                 "type": (memory.get("memory_type") or "memory").lower(),
+                "category": (memory.get("category") or "").strip().lower(),
                 "status": memory.get("retention_status", "long_term"),
+                "importance": memory.get("importance_score", 0.8),
+                "short_description": memory.get("short_description", ""),
+                "created_at": memory.get("created_at", ""),
+                "event_date": ev_date,
+                "event_time": ev_time,
+                "set_ago_label": span["set_ago_label"],
+                "time_left_label": span["time_left_label"],
             })
             for related_id in memory.get("related_memory_ids", []):
                 edges.append({"source": memory_id, "target": str(related_id), "relationship": "related"})
@@ -786,11 +978,20 @@ class MemoryDatabase:
                     tid = temp_mem["_id"]
                     if tid not in node_ids:
                         node_ids.add(tid)
+                        span = self._compute_temporal_span(temp_mem.get("created_at"), temp_mem.get("event_date"), temp_mem.get("event_time"), now=now_local)
                         nodes.append({
                             "id": tid,
-                            "label": temp_mem.get("memory_text", "")[:80],
+                            "label": temp_mem.get("memory_text", "")[:120],
                             "type": "temporary",
+                            "category": (temp_mem.get("category") or "").strip().lower(),
                             "status": "temporary",
+                            "importance": temp_mem.get("importance_score", 0.5),
+                            "short_description": temp_mem.get("short_description", ""),
+                            "created_at": temp_mem.get("created_at", ""),
+                            "event_date": temp_mem.get("event_date"),
+                            "event_time": temp_mem.get("event_time"),
+                            "set_ago_label": span["set_ago_label"],
+                            "time_left_label": span["time_left_label"],
                         })
             except Exception:
                 pass
@@ -808,6 +1009,63 @@ class MemoryDatabase:
                                       "relationship": relation.get("relationship", "related")})
             except Exception:
                 pass
+
+        # Synthesize semantic similarity links between memories in the same topic domain or sharing key concepts
+        domain_patterns = [
+            ("Anime & Media", re.compile(r"\b(?:anime|character|manga|naruto|sasuke|goku|luffy|gojo|sukuna|zoro|itachi|tanjiro|demon slayer|one piece|dragon ball|attack on titan|death note|jujutsu|movie|film|series|show|song|music|singer|band|actor|actress|game|gaming|marvel|dc|comic|cartoon)\b", re.I)),
+            ("Food & Dining", re.compile(r"\b(?:food|momos|momo|chicken|pizza|burger|pasta|biryani|coffee|tea|drink|cuisine|dish|eat|eating|snack|meal|restaurant|sweet)\b", re.I)),
+            ("Tech & Coding", re.compile(r"\b(?:python|fastapi|mongodb|javascript|typescript|react|node|code|coding|cooding|programming|developer|software|backend|frontend|api|database|sql|ai|ml|numpy|pandas|java|html|css)\b", re.I)),
+            ("Study & Exams", re.compile(r"\b(?:exam|gate|study|studying|science|physics|chemistry|biology|photosynthesis|phtosynthesis|math|maths|subject|subjects|college|university|school|homework|assignment|quiz|test|midterm|viva)\b", re.I)),
+            ("Identity", re.compile(r"\b(?:personal_identity|identity|name is|my name|call me|live in|lives in|nagpur|city|home|age|birthday|family)\b", re.I)),
+            ("Schedule", re.compile(r"\b(?:upcoming_event|tomorrow|tommorw|tomorow|today|tonight|interview|meeting|appointment|flight|trip|travel|deadline|reminder|checklist|docs)\b", re.I)),
+        ]
+        stop_kw = {"user", "users", "favorite", "favourite", "prefers", "prefer", "like", "likes", "have", "having", "study", "studying", "about", "that", "this", "with", "from", "your", "name", "tomorrow", "today"}
+
+        def _node_domain(nd: dict) -> str:
+            blob = f"{nd.get('label', '')} {nd.get('category', '')}".lower()
+            for dom_name, pat in domain_patterns:
+                if pat.search(blob):
+                    return dom_name
+            return ""
+
+        def _node_kws(nd: dict) -> set[str]:
+            words = re.findall(r"[a-zA-Z0-9]+", (nd.get("label") or "").lower())
+            return {w[:5] if len(w) > 5 else w for w in words if len(w) >= 4 and w not in stop_kw}
+
+        domains = [_node_domain(nd) for nd in nodes]
+        kw_sets = [_node_kws(nd) for nd in nodes]
+        for idx, nd in enumerate(nodes):
+            if domains[idx]:
+                nd["topic"] = domains[idx]
+
+        for i in range(len(nodes)):
+            for j in range(i + 1, len(nodes)):
+                rel = None
+                if domains[i] and domains[i] == domains[j]:
+                    rel = domains[i].lower().replace(" & ", "_")
+                else:
+                    shared = kw_sets[i] & kw_sets[j]
+                    if shared:
+                        rel = sorted(shared)[0]
+                if rel:
+                    edges.append({"source": nodes[i]["id"], "target": nodes[j]["id"], "relationship": rel})
+
+        # Connect personal identity node (e.g. "Manthan") as hub to each distinct cluster representative
+        identity_idxs = [
+            idx for idx, nd in enumerate(nodes)
+            if domains[idx] == "Identity" or nd.get("category") in {"personal_identity", "identity", "name"}
+        ]
+        if identity_idxs and len(nodes) > 1:
+            hub_idx = identity_idxs[0]
+            hub_id = nodes[hub_idx]["id"]
+            linked_domains: set[str] = set()
+            for idx, nd in enumerate(nodes):
+                if idx == hub_idx:
+                    continue
+                dom = domains[idx] or nd.get("category") or nd["id"]
+                if dom not in linked_domains:
+                    linked_domains.add(dom)
+                    edges.append({"source": hub_id, "target": nd["id"], "relationship": "profile", "strength": "hub"})
 
         # Deduplicate edges
         unique_edges = []
@@ -883,7 +1141,10 @@ class MemoryDatabase:
         """Retrieve a single memory document by its string _id."""
         self._require_connection()
         try:
-            doc = self._collection.find_one({"_id": ObjectId(memory_id)})
+            oid = ObjectId(memory_id)
+            doc = self._collection.find_one({"_id": oid})
+            if not doc and self._temporary_collection is not None:
+                doc = self._temporary_collection.find_one({"_id": oid})
             if doc:
                 doc["_id"] = str(doc["_id"])
             return doc
@@ -1059,6 +1320,188 @@ class MemoryDatabase:
 
         return results
 
+    def get_assistant_context(
+        self,
+        user_id: Optional[str] = "default_user",
+        now: Optional[datetime] = None,
+        limit: int = 60,
+    ) -> dict:
+        """Build personal profile + time-aware upcoming reminders for proactive assistant replies & briefing."""
+        from ai.ollama_client import extract_temporal_metadata, get_local_time_context
+
+        self._require_connection()
+        current = now or datetime.now().astimezone()
+        today = current.date()
+        time_ctx = get_local_time_context(current)
+
+        docs: list[dict] = []
+        try:
+            query: dict = {"retention_status": {"$ne": "superseded"}}
+            if user_id and user_id != "default_user":
+                query["user_id"] = {"$in": [user_id, "default_user"]}
+            cursor = (
+                self._collection
+                .find(query)
+                .sort("created_at", DESCENDING)
+                .limit(limit)
+            )
+            for doc in cursor:
+                if isinstance(doc, dict):
+                    doc["_id"] = str(doc.get("_id", ""))
+                    docs.append(doc)
+        except Exception as exc:
+            logger.debug("Error loading assistant context: %s", exc)
+
+        user_name: Optional[str] = None
+        profile_facts: list[dict] = []
+        upcoming_events: list[dict] = []
+        seen_profile: set[str] = set()
+        seen_events: set[str] = set()
+
+        profile_cats = {
+            "personal_identity", "identity", "name", "location", "education",
+            "profession", "preferences", "hobbies", "interests", "tech_interests",
+            "relationship", "relationships", "general_fact", "goals",
+        }
+        event_cues = re.compile(
+            r"\b(?:exam|test|quiz|midterm|viva|interview|meeting|appointment|"
+            r"deadline|submission|flight|train|trip|tomorrow|tommorw|tomorow|today|tonight|todo|to-do|reminder)\b",
+            re.IGNORECASE,
+        )
+        pref_or_identity_re = re.compile(
+            r"\b(?:fav[a-z]*|prefers?|likes?|loves?|dislikes?|enjoy[a-z]*|fond\s+of|obsessed\s+with|"
+            r"best\s+(?:friend|character|anime|movie|food|color|colour|show|song|game)|"
+            r"name\s+is|lives?\s+in|hobb(?:y|ies))\b",
+            re.IGNORECASE,
+        )
+        action_intent_re = re.compile(
+            r"\b(?:plan\s+to|need\s+to|have\s+to|must|going\s+to|will\s+(?:study|prepare|pack|submit|finish|buy|attend)|"
+            r"prepare|study|pack|submit|finish|remind)\b",
+            re.IGNORECASE,
+        )
+
+        for doc in docs:
+            text = str(doc.get("memory_text") or doc.get("memory") or "").strip()
+            if not text:
+                continue
+            cat = str(doc.get("category") or "").lower()
+            mtype = str(doc.get("memory_type") or "").upper()
+            is_static_pref = bool(pref_or_identity_re.search(text)) and not bool(action_intent_re.search(text)) and not bool(event_cues.search(text))
+
+            if not user_name:
+                m_name = re.search(
+                    r"(?:user'?s?\s+name\s+is|my\s+name\s+is|call\s+me)\s+([A-Za-z][A-Za-z\s]{1,24})",
+                    text,
+                    re.IGNORECASE,
+                )
+                if m_name:
+                    user_name = m_name.group(1).strip().rstrip(".,!?")
+                elif cat in {"personal_identity", "identity", "name"} and re.match(r"^[A-Z][a-z]{1,20}$", text):
+                    user_name = text
+
+            # Determine event_date explicitly or by interpreting relative dates from created_at
+            ev_date_str = doc.get("event_date")
+            ev_time = doc.get("event_time")
+            is_time_sensitive = bool(doc.get("is_time_sensitive"))
+            if not ev_date_str and event_cues.search(text):
+                ref_dt = current
+                created_raw = doc.get("created_at")
+                if isinstance(created_raw, str) and created_raw:
+                    try:
+                        parsed_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                        if parsed_dt.tzinfo is not None:
+                            ref_dt = parsed_dt.astimezone(current.tzinfo)
+                        else:
+                            ref_dt = parsed_dt
+                    except Exception:
+                        pass
+                inferred = extract_temporal_metadata(text, now=ref_dt)
+                ev_date_str = inferred.get("event_date")
+                ev_time = ev_time or inferred.get("event_time")
+                if ev_date_str:
+                    is_time_sensitive = True
+
+            is_upcoming = False
+            priority = 9
+            timing_badge = ""
+            days_until: Optional[int] = None
+
+            if isinstance(ev_date_str, str) and re.match(r"^\d{4}-\d{2}-\d{2}$", ev_date_str) and not is_static_pref:
+                try:
+                    ev_d = date.fromisoformat(ev_date_str)
+                    delta = (ev_d - today).days
+                    days_until = delta
+                    if delta >= 0:
+                        is_upcoming = True
+                        if delta == 0:
+                            timing_badge = "TODAY"
+                            priority = 0
+                        elif delta == 1:
+                            timing_badge = "TOMORROW"
+                            priority = 1
+                        elif delta <= 7:
+                            timing_badge = f"IN {delta} DAYS ({ev_d.strftime('%a')})"
+                            priority = 2
+                        else:
+                            timing_badge = ev_d.strftime("%b %d").replace(" 0", " ")
+                            priority = 3
+                except Exception:
+                    pass
+            elif (not is_static_pref) and (
+                cat in {"task", "todo", "reminder"}
+                or doc.get("source") == "todo_rail"
+                or event_cues.search(text)
+                or (
+                    (doc.get("is_intention") or cat in {"upcoming_event", "future_intention", "goal"})
+                    and action_intent_re.search(text)
+                )
+            ):
+                is_upcoming = True
+                timing_badge = "UPCOMING"
+                priority = 4
+
+            if is_upcoming and text.lower() not in seen_events:
+                seen_events.add(text.lower())
+                span = self._compute_temporal_span(
+                    doc.get("created_at"),
+                    ev_date_str,
+                    ev_time,
+                    now=current,
+                )
+                upcoming_events.append({
+                    "id": doc.get("_id", ""),
+                    "memory_text": text,
+                    "category": cat or "upcoming_event",
+                    "memory_type": mtype or "EPISODIC",
+                    "created_at": doc.get("created_at", ""),
+                    "event_date": ev_date_str,
+                    "event_time": ev_time,
+                    "timing_badge": timing_badge,
+                    "set_ago_label": span["set_ago_label"],
+                    "time_left_label": span["time_left_label"],
+                    "days_until": days_until,
+                    "priority": priority,
+                    "is_time_sensitive": is_time_sensitive or bool(ev_date_str),
+                })
+            elif (is_static_pref or cat in profile_cats or mtype == "SEMANTIC") and text.lower() not in seen_profile:
+                seen_profile.add(text.lower())
+                profile_facts.append({
+                    "id": doc.get("_id", ""),
+                    "memory_text": text,
+                    "category": cat or "general",
+                    "memory_type": mtype or "SEMANTIC",
+                })
+
+        upcoming_events.sort(key=lambda item: (item.get("priority", 9), item.get("event_date") or "9999-99-99"))
+
+        return {
+            "time_context": time_ctx,
+            "user_name": user_name,
+            "profile_facts": profile_facts[:10],
+            "upcoming_events": upcoming_events[:8],
+            "total_memories": len(docs),
+        }
+
     # ── Update ─────────────────────────────────────────────────────────────
 
     def update_memory(self, memory_id: str, updates: dict) -> Optional[dict]:
@@ -1101,6 +1544,8 @@ class MemoryDatabase:
                     set_fields["memory_text"] = text
                     set_fields["memory"] = text
                     set_fields["normalized_text"] = " ".join(text.casefold().split())
+                    if "short_description" not in updates:
+                        set_fields["short_description"] = ""
             elif key == "memory_type":
                 if isinstance(value, str) and value.strip().upper() in VALID_MEMORY_TYPES:
                     set_fields["memory_type"] = value.strip().upper()
@@ -1160,6 +1605,14 @@ class MemoryDatabase:
                 temp_result = self._temporary_collection.delete_one({"_id": oid})
                 deleted = temp_result.deleted_count > 0
             if deleted:
+                rel_col = self._relationships_collection
+                if rel_col is None and self._client is not None:
+                    rel_col = self._client[self._db_name]["relationships"]
+                if rel_col is not None:
+                    try:
+                        rel_col.delete_many({"$or": [{"source": str(memory_id)}, {"target": str(memory_id)}]})
+                    except Exception:
+                        pass
                 logger.info("Memory deleted: id=%s", memory_id)
             else:
                 logger.warning("Memory not found for deletion: id=%s", memory_id)
@@ -1167,6 +1620,15 @@ class MemoryDatabase:
         except Exception as exc:
             logger.error("Error deleting memory %s: %s", memory_id, exc)
             return False
+
+    def delete_memories(self, memory_ids: list[str]) -> int:
+        """Delete multiple memory documents and clean up any connected relationship edges."""
+        self._require_connection()
+        deleted_count = 0
+        for mid in memory_ids:
+            if mid and self.delete_memory(str(mid)):
+                deleted_count += 1
+        return deleted_count
 
     def delete_all_memories(self) -> int:
         """Delete all memories. Returns the count of deleted documents."""

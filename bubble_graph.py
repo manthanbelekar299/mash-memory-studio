@@ -22,7 +22,7 @@ def get_bubble_rope_html(nodes: list[dict[str, Any]], edges: list[dict[str, Any]
 <style>
   * {{ margin: 0; padding: 0; box-sizing: border-box; user-select: none; }}
   body {{
-    background: radial-gradient(circle at 50% 40%, #201048 0%, #0e0722 60%, #060310 100%);
+    background: radial-gradient(circle at 50% 45%, #10244e 0%, #070c18 65%, #05070c 100%);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     color: #ffffff;
     height: 100vh;
@@ -34,25 +34,29 @@ def get_bubble_rope_html(nodes: list[dict[str, Any]], edges: list[dict[str, Any]
     top: 14px;
     left: 16px;
     display: flex;
-    gap: 8px;
+    gap: 6px;
+    padding: 5px;
+    background: rgba(8, 13, 24, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 10px;
+    backdrop-filter: blur(10px);
     z-index: 20;
   }}
   .tool-btn {{
-    background: rgba(255, 255, 255, 0.1);
-    border: 1px solid rgba(255, 255, 255, 0.2);
-    color: #ffffff;
-    padding: 6px 14px;
-    border-radius: 999px;
-    font-size: 12.5px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: #cbd5e1;
+    padding: 6px 12px;
+    border-radius: 7px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    backdrop-filter: blur(8px);
-    transition: all 0.2s ease;
+    transition: all 0.16s ease;
   }}
   .tool-btn:hover {{
-    background: rgba(147, 51, 234, 0.4);
-    border-color: rgba(192, 132, 252, 0.6);
-    transform: translateY(-1px);
+    background: #101a30;
+    border-color: rgba(148, 163, 184, 0.25);
+    color: #ffffff;
   }}
   .legend {{
     position: absolute;
@@ -60,39 +64,39 @@ def get_bubble_rope_html(nodes: list[dict[str, Any]], edges: list[dict[str, Any]
     left: 16px;
     display: flex;
     gap: 14px;
-    background: rgba(14, 7, 34, 0.75);
-    border: 1px solid rgba(255, 255, 255, 0.15);
-    border-radius: 999px;
-    padding: 6px 16px;
-    font-size: 12px;
-    backdrop-filter: blur(8px);
+    background: rgba(8, 13, 24, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-size: 11.5px;
+    backdrop-filter: blur(10px);
     z-index: 20;
   }}
-  .legend-item {{ display: flex; align-items: center; gap: 6px; }}
-  .legend-dot {{ width: 10px; height: 10px; border-radius: 50%; }}
-  .legend-dot.semantic {{ background: #38bdf8; box-shadow: 0 0 8px #38bdf8; }}
-  .legend-dot.episodic {{ background: #ec4899; box-shadow: 0 0 8px #ec4899; }}
-  .legend-dot.procedural {{ background: #fbbf24; box-shadow: 0 0 8px #fbbf24; }}
-  .legend-dot.temporary {{ background: #a855f7; box-shadow: 0 0 8px #a855f7; }}
+  .legend-item {{ display: flex; align-items: center; gap: 6px; color: #cbd5e1; }}
+  .legend-dot {{ width: 8px; height: 8px; border-radius: 50%; }}
+  .legend-dot.semantic {{ background: #ffffff; }}
+  .legend-dot.episodic {{ background: #3b82f6; }}
+  .legend-dot.procedural {{ background: #93c5fd; }}
+  .legend-dot.temporary {{ background: #64748b; }}
 
   .detail-sheet {{
     position: absolute;
     top: 14px;
     right: 16px;
     width: 290px;
-    background: rgba(22, 11, 48, 0.92);
-    border: 1px solid rgba(192, 132, 252, 0.4);
-    border-radius: 14px;
+    background: rgba(8, 13, 24, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 12px;
     padding: 14px;
-    box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+    box-shadow: 0 12px 32px rgba(0,0,0,0.55);
     backdrop-filter: blur(12px);
     z-index: 20;
     display: none;
     animation: fadeIn 0.2s ease;
   }}
   @keyframes fadeIn {{ from {{ opacity: 0; transform: translateY(-4px); }} to {{ opacity: 1; transform: translateY(0); }} }}
-  .detail-sheet h4 {{ font-size: 14px; color: #c084fc; margin-bottom: 6px; }}
-  .detail-sheet p {{ font-size: 12.5px; color: #e2e8f0; line-height: 1.45; margin-bottom: 8px; }}
+  .detail-sheet h4 {{ font-size: 12px; font-family: monospace; letter-spacing: 0.06em; color: #93c5fd; margin-bottom: 6px; }}
+  .detail-sheet p {{ font-size: 12.5px; color: #f8fafc; line-height: 1.5; margin-bottom: 8px; }}
   .detail-meta {{ font-size: 11px; color: #94a3b8; font-family: monospace; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 6px; }}
 
   canvas {{ display: block; width: 100%; height: 100%; cursor: grab; }}
@@ -101,10 +105,10 @@ def get_bubble_rope_html(nodes: list[dict[str, Any]], edges: list[dict[str, Any]
 </head>
 <body>
   <div class="toolbar">
-    <button class="tool-btn" onclick="shakeBubbles()">🌪️ Shake</button>
-    <button class="tool-btn" onclick="tugRopes()">🪢 Tug Ropes</button>
-    <button class="tool-btn" onclick="floatDrift()">🫧 Float Drift</button>
-    <button class="tool-btn" onclick="resetView()">🎯 Reset Center</button>
+    <button class="tool-btn" onclick="shakeBubbles()">Disperse</button>
+    <button class="tool-btn" onclick="tugRopes()">Cluster</button>
+    <button class="tool-btn" onclick="floatDrift()">Drift</button>
+    <button class="tool-btn" onclick="resetView()">Center</button>
   </div>
 
   <div class="legend">
@@ -116,7 +120,7 @@ def get_bubble_rope_html(nodes: list[dict[str, Any]], edges: list[dict[str, Any]
 
   <div class="detail-sheet" id="detailSheet">
     <div style="display:flex; justify-content:space-between; align-items:center;">
-      <h4 id="detailType">Bubble Memory</h4>
+      <h4 id="detailType">MEMORY NODE</h4>
       <span style="cursor:pointer; color:#94a3b8; font-size:16px;" onclick="document.getElementById('detailSheet').style.display='none'">&times;</span>
     </div>
     <p id="detailContent"></p>
@@ -133,17 +137,25 @@ def get_bubble_rope_html(nodes: list[dict[str, Any]], edges: list[dict[str, Any]
     let width = canvas.width = window.innerWidth;
     let height = canvas.height = window.innerHeight;
 
-    window.addEventListener('resize', () => {{
-      width = canvas.width = window.innerWidth;
-      height = canvas.height = window.innerHeight;
-    }});
+    function syncDpr() {{
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = window.innerWidth;
+      height = window.innerHeight;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      canvas.style.width = width + 'px';
+      canvas.style.height = height + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }}
+    syncDpr();
+    window.addEventListener('resize', syncDpr);
 
-    // Color maps for glossy bubbles
+    // White • Black • Navy Blue node palette
     const BUBBLE_COLORS = {{
-      semantic:   {{ top: '#bae6fd', mid: '#38bdf8', bot: '#0369a1', glow: '#38bdf8', emoji: '🧠' }},
-      episodic:   {{ top: '#fbcfe8', mid: '#ec4899', bot: '#9d174d', glow: '#ec4899', emoji: '🎬' }},
-      procedural: {{ top: '#fef3c7', mid: '#fbbf24', bot: '#b45309', glow: '#fbbf24', emoji: '⚙️' }},
-      temporary:  {{ top: '#e9d5ff', mid: '#a855f7', bot: '#6b21a8', glow: '#a855f7', emoji: '⏳' }}
+      semantic:   {{ fill: '#070b14', ring: '#ffffff', core: '#ffffff', text: '#ffffff', code: 'SEM', glow: 'rgba(255,255,255,0.18)' }},
+      episodic:   {{ fill: '#09152e', ring: '#3b82f6', core: '#60a5fa', text: '#e2e8f0', code: 'EPI', glow: 'rgba(59,130,246,0.24)' }},
+      procedural: {{ fill: '#0d1b38', ring: '#93c5fd', core: '#93c5fd', text: '#f8fafc', code: 'PRO', glow: 'rgba(147,197,253,0.2)' }},
+      temporary:  {{ fill: '#0b101b', ring: '#64748b', core: '#94a3b8', text: '#94a3b8', code: 'TMP', glow: 'rgba(100,116,139,0.16)' }}
     }};
 
     // Setup bubble nodes
@@ -166,9 +178,10 @@ def get_bubble_rope_html(nodes: list[dict[str, Any]], edges: list[dict[str, Any]
         y: cy + Math.sin(angle) * dist + (Math.random() - 0.5) * 40,
         vx: (Math.random() - 0.5) * 0.8,
         vy: (Math.random() - 0.5) * 0.8,
-        radius: 38 + (i % 3) * 4,
+        radius: 22 + (i % 3) * 3,
         phase: Math.random() * Math.PI * 2,
         floatSpeed: 0.02 + Math.random() * 0.015,
+        spinDir: i % 2 === 0 ? 1 : -1,
         isDragging: false,
         raw: n
       }};
@@ -213,7 +226,7 @@ def get_bubble_rope_html(nodes: list[dict[str, Any]], edges: list[dict[str, Any]
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
 
-      dragBubble = nodes.find(n => Math.hypot(n.x - mx, n.y - my) <= n.radius + 6);
+      dragBubble = nodes.find(n => Math.abs(n.x - mx) <= 84 && Math.abs(n.y - my) <= 26);
       if (dragBubble) {{
         dragBubble.isDragging = true;
         dragOffsetX = mx - dragBubble.x;
@@ -242,10 +255,10 @@ def get_bubble_rope_html(nodes: list[dict[str, Any]], edges: list[dict[str, Any]
 
     function showDetail(b) {{
       const sheet = document.getElementById('detailSheet');
-      document.getElementById('detailType').textContent = `${{b.style.emoji}} ${{b.type.toUpperCase()}} BUBBLE`;
+      document.getElementById('detailType').textContent = `${{b.type.toUpperCase()}} NODE`;
       document.getElementById('detailContent').textContent = b.label;
       const connected = edges.filter(e => e.source === b.id || e.target === b.id).length;
-      document.getElementById('detailMeta').textContent = `ID: ${{b.id}} | Connected Ropes: ${{connected}} | Radius: ${{b.radius}}px`;
+      document.getElementById('detailMeta').textContent = `ID: ${{b.id}} | Links: ${{connected}} | Type: ${{b.type.toUpperCase()}}`;
       sheet.style.display = 'block';
     }}
 
@@ -354,141 +367,57 @@ def get_bubble_rope_html(nodes: list[dict[str, Any]], edges: list[dict[str, Any]
         }}
       }}
 
-      // 4. Draw Ropes (Ties)
-      for (const edge of edges) {{
+      // 4. Clean Cubic Bezier Connectors
+      edges.forEach((edge) => {{
         const s = nodes.find(n => n.id === edge.source);
         const t = nodes.find(n => n.id === edge.target);
-        if (!s || !t) continue;
+        if (!s || !t) return;
 
-        const dx = t.x - s.x;
-        const dy = t.y - s.y;
-        const dist = Math.hypot(dx, dy);
+        const isActive = selectedBubble && (edge.source === selectedBubble.id || edge.target === selectedBubble.id);
+        const leftToRight = t.x >= s.x;
+        const sx = leftToRight ? s.x + 84 : s.x - 84;
+        const tx = leftToRight ? t.x - 84 : t.x + 84;
+        const dx = Math.max(36, Math.abs(tx - sx) * 0.48);
 
-        // Rope catenary sag calculation
-        const midX = (s.x + t.x) / 2;
-        const midY = (s.y + t.y) / 2;
-        const sag = Math.max(0, 22 - (dist / edge.restLength) * 16);
-        const ctrlX = midX;
-        const ctrlY = midY + sag;
-
-        // Base rope shadow
         ctx.beginPath();
-        ctx.moveTo(s.x, s.y);
-        ctx.quadraticCurveTo(ctrlX, ctrlY, t.x, t.y);
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.4)';
-        ctx.lineWidth = 5;
+        ctx.moveTo(sx, s.y);
+        ctx.bezierCurveTo(leftToRight ? sx + dx : sx - dx, s.y, leftToRight ? tx - dx : tx + dx, t.y, tx, t.y);
+        ctx.strokeStyle = isActive ? '#ffffff' : 'rgba(148, 163, 184, 0.36)';
+        ctx.lineWidth = isActive ? 1.8 : 1.2;
         ctx.stroke();
+      }});
 
-        // Braided Rope cord
-        ctx.beginPath();
-        ctx.moveTo(s.x, s.y);
-        ctx.quadraticCurveTo(ctrlX, ctrlY, t.x, t.y);
-        ctx.strokeStyle = '#d4a373'; // warm golden rope twine
-        ctx.lineWidth = 3.5;
-        ctx.stroke();
-
-        // Braided Rope highlights (dashed line)
-        ctx.beginPath();
-        ctx.setLineDash([4, 4]);
-        ctx.moveTo(s.x, s.y);
-        ctx.quadraticCurveTo(ctrlX, ctrlY, t.x, t.y);
-        ctx.strokeStyle = '#fae1c7';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-        ctx.setLineDash([]); // reset
-
-        // Tied Knot rings at each bubble perimeter
-        const angleS = Math.atan2(ctrlY - s.y, ctrlX - s.x);
-        const knotSx = s.x + Math.cos(angleS) * s.radius;
-        const knotSy = s.y + Math.sin(angleS) * s.radius;
-        ctx.beginPath();
-        ctx.arc(knotSx, knotSy, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#b45309';
-        ctx.fill();
-        ctx.strokeStyle = '#fde68a';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-
-        const angleT = Math.atan2(ctrlY - t.y, ctrlX - t.x);
-        const knotTx = t.x + Math.cos(angleT) * t.radius;
-        const knotTy = t.y + Math.sin(angleT) * t.radius;
-        ctx.beginPath();
-        ctx.arc(knotTx, knotTy, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#b45309';
-        ctx.fill();
-        ctx.strokeStyle = '#fde68a';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-
-        // Relationship label pill
-        if (edge.relationship && edge.relationship !== 'rope_tie') {{
-          ctx.font = '10.5px sans-serif';
-          const textW = ctx.measureText(edge.relationship).width;
-          ctx.fillStyle = 'rgba(26, 14, 56, 0.85)';
-          ctx.fillRect(ctrlX - textW / 2 - 6, ctrlY - 8, textW + 12, 16);
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
-          ctx.strokeRect(ctrlX - textW / 2 - 6, ctrlY - 8, textW + 12, 16);
-          ctx.fillStyle = '#e2e8f0';
-          ctx.textAlign = 'center';
-          ctx.fillText(edge.relationship, ctrlX, ctrlY + 4);
-        }}
-      }}
-
-      // 5. Draw Glossy 3D Bubbles
+      // 5. Sleek Architectural Node Cards
       for (const node of nodes) {{
         const isSelected = selectedBubble && selectedBubble.id === node.id;
-        const r = node.radius;
+        const w = 168;
+        const h = 52;
+        const x0 = node.x - w / 2;
+        const y0 = node.y - h / 2;
 
-        // Outer soft glow aura
+        ctx.fillStyle = '#0d121f';
         ctx.beginPath();
-        ctx.arc(node.x, node.y, r + (isSelected ? 14 : 8), 0, Math.PI * 2);
-        ctx.fillStyle = isSelected ? 'rgba(255, 255, 255, 0.4)' : `${{node.style.glow}}28`;
+        ctx.roundRect(x0, y0, w, h, 8);
         ctx.fill();
-
-        // 3D Spherical Radial Gradient Body
-        const grad = ctx.createRadialGradient(
-          node.x - r * 0.35, node.y - r * 0.35, r * 0.1,
-          node.x, node.y, r
-        );
-        grad.addColorStop(0, '#ffffff');
-        grad.addColorStop(0.25, node.style.top);
-        grad.addColorStop(0.65, node.style.mid);
-        grad.addColorStop(1, node.style.bot);
-
-        ctx.beginPath();
-        ctx.arc(node.x, node.y, r, 0, Math.PI * 2);
-        ctx.fillStyle = grad;
-        ctx.fill();
-
-        // Rim highlight
-        ctx.strokeStyle = isSelected ? '#ffffff' : 'rgba(255, 255, 255, 0.7)';
-        ctx.lineWidth = isSelected ? 3 : 1.8;
+        ctx.strokeStyle = isSelected ? '#ffffff' : 'rgba(255, 255, 255, 0.14)';
+        ctx.lineWidth = isSelected ? 1.5 : 1;
         ctx.stroke();
 
-        // Specular reflection highlight oval (looks like shiny glass bubble reflection)
+        ctx.fillStyle = node.style.ring;
         ctx.beginPath();
-        ctx.ellipse(node.x - r * 0.35, node.y - r * 0.38, r * 0.28, r * 0.14, -Math.PI / 4, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+        ctx.roundRect(x0 + 1, y0 + 9, 3, h - 18, 2);
         ctx.fill();
 
-        // Second subtle rim light at bottom right
-        ctx.beginPath();
-        ctx.ellipse(node.x + r * 0.32, node.y + r * 0.32, r * 0.22, r * 0.09, -Math.PI / 4, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
-        ctx.fill();
+        ctx.font = '600 9px monospace';
+        ctx.fillStyle = '#94a3b8';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText(node.type.toUpperCase(), x0 + 12, y0 + 9);
 
-        // Emoji & Label inside bubble
-        ctx.font = '16px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(node.style.emoji, node.x, node.y - 4);
-
-        ctx.font = 'bold 11px sans-serif';
-        ctx.fillStyle = '#ffffff';
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.8)';
-        ctx.shadowBlur = 4;
-        const shortLabel = node.label.length > 14 ? node.label.slice(0, 12) + '..' : node.label;
-        ctx.fillText(shortLabel, node.x, node.y + 13);
-        ctx.shadowBlur = 0; // reset
+        const shortLabel = node.label.length > 21 ? node.label.slice(0, 20) + '..' : node.label;
+        ctx.font = '500 11.5px sans-serif';
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(shortLabel, x0 + 12, y0 + 25);
       }}
 
       requestAnimationFrame(animate);

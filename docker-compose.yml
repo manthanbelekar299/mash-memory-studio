@@ -1,0 +1,43 @@
+services:
+  app:
+    build: .
+    container_name: mash-memory-studio
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      PORT: "8000"
+      OLLAMA_HOST: "${OLLAMA_HOST:-http://ollama:11434}"
+      OLLAMA_MODEL: "${OLLAMA_MODEL:-llama3.2:latest}"
+      MONGODB_URI: "${MONGODB_URI:-mongodb://mongodb:27017/}"
+      MONGODB_DATABASE: "${MONGODB_DATABASE:-agentic_memory}"
+      CORS_ORIGINS: "${CORS_ORIGINS:-*}"
+      LOCAL_DB_FALLBACK: "${LOCAL_DB_FALLBACK:-true}"
+    depends_on:
+      - mongodb
+      - ollama
+    volumes:
+      - mash_data:/app/data
+    restart: unless-stopped
+
+  mongodb:
+    image: mongo:7
+    container_name: mash-mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: mash-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  mash_data:
+  mongo_data:
+  ollama_data:

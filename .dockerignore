@@ -1,0 +1,17 @@
+.venv/
+venv/
+.git/
+.pytest_cache/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.msi
+*.exe
+.env
+*.env
+tests/

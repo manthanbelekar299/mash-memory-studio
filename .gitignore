@@ -44,6 +44,10 @@ build/
 .pytest_cache/
 .cache/
 
+# Installers / binaries
+*.msi
+*.exe
+
 # Coverage
 .coverage
 htmlcov/
