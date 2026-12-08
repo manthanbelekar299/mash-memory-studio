@@ -623,6 +623,7 @@ class TestCloudLLMFallback:
     @patch("ai.ollama_client._get_client")
     def test_generate_baby_response_uses_gemini_multimodal_when_ollama_offline(self, mock_get_client, mock_post):
         from ai.ollama_client import generate_baby_response
+        from database.mongodb import check_mongodb_connection
 
         mock_client = MagicMock()
         mock_client.chat.side_effect = ConnectionError("Connection refused")
@@ -631,15 +632,25 @@ class TestCloudLLMFallback:
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
-            "choices": [{"message": {"content": "Hello Manthan! That chart shows physics notes."}}]
+            "candidates": [{"content": {"parts": [{"text": "Hello Manthan! That chart shows physics notes."}]}}]
         }
         mock_post.return_value = mock_resp
 
         out = generate_baby_response("Describe this image", images=["AAAA"])
         assert out["success"] is True
         assert "physics notes" in out["response"]
-        sent_msgs = mock_post.call_args.kwargs["json"]["messages"]
-        assert any(isinstance(m.get("content"), list) for m in sent_msgs)
+        sent_payload = mock_post.call_args.kwargs["json"]
+        assert "contents" in sent_payload
+        assert sent_payload["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+        assert any(
+            any("inlineData" in p for p in c.get("parts", []))
+            for c in sent_payload["contents"]
+        )
+
+        # Also verify MongoDB URI credentials are masked in /health helper
+        masked = check_mongodb_connection(uri="mongodb+srv://user1:SecretPass@cluster0.test.mongodb.net/")
+        assert "SecretPass" not in masked["uri"]
+        assert "***" in masked["uri"]
 
 
 

@@ -478,7 +478,14 @@ def _run_chat_pipeline(
         mem_type = (processing.get("memory_type") or "TEMPORARY").upper()
         cat = processing.get("category") or "chit_chat"
         is_stored = bool(processing.get("stored")) or processing.get("decision") == "LONG_TERM"
-        fallback_resp = _format_direct_memory_response(display_user_message or prompt_text, mem_type, cat, is_stored)
+        err_detail = str(answer.get("error") or processing.get("reason") or "")
+        fallback_resp = _format_direct_memory_response(
+            display_user_message or prompt_text,
+            mem_type,
+            cat,
+            is_stored,
+            error=err_detail,
+        )
         answer = {
             "success": True,
             "response": fallback_resp,

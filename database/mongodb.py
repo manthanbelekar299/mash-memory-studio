@@ -1805,12 +1805,13 @@ def check_mongodb_connection(
     """
     _uri = uri or MONGODB_URI
     _db = db_name or MONGODB_DB
+    safe_uri = re.sub(r"(://[^:/@]+:)[^@]+(@)", r"\1***\2", _uri)
     is_local = "localhost" in _uri.lower() or "127.0.0.1" in _uri.lower()
-    timeout_ms = 400 if (MongoClient is _REAL_MONGO_CLIENT and is_local) else 2000
+    timeout_ms = 400 if (MongoClient is _REAL_MONGO_CLIENT and is_local) else 5000
     try:
         client = MongoClient(_uri, serverSelectionTimeoutMS=timeout_ms)
         client.admin.command("ping")
         client.close()
-        return {"connected": True, "uri": _uri, "db_name": _db, "error": ""}
+        return {"connected": True, "uri": safe_uri, "db_name": _db, "error": ""}
     except Exception as exc:
-        return {"connected": False, "uri": _uri, "db_name": _db, "error": str(exc)}
+        return {"connected": False, "uri": safe_uri, "db_name": _db, "error": str(exc)}

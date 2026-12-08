@@ -324,6 +324,101 @@ def _convert_messages_for_cloud(messages: list[dict[str, Any]]) -> list[dict[str
     return converted
 
 
+def _call_gemini_native(
+    cfg: dict[str, str],
+    messages: list[dict[str, Any]],
+    *,
+    json_mode: bool = False,
+    temperature: float = 0.3,
+    max_tokens: int = 1024,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Call Google Gemini's native generateContent REST API directly (disabling thinking tokens)."""
+    system_parts: list[dict[str, str]] = []
+    contents: list[dict[str, Any]] = []
+    for msg in messages:
+        role = str(msg.get("role") or "user").lower()
+        text = str(msg.get("content") or "").strip()
+        imgs = msg.get("images") or []
+        if role == "system":
+            if text:
+                system_parts.append({"text": text})
+            continue
+        gem_role = "model" if role == "assistant" else "user"
+        parts: list[dict[str, Any]] = []
+        if text:
+            parts.append({"text": text})
+        for img in imgs:
+            raw_b64 = str(img or "").strip()
+            if not raw_b64:
+                continue
+            mime = "image/jpeg"
+            if raw_b64.startswith("data:"):
+                header, _, b64_data = raw_b64.partition(",")
+                if ";" in header and ":" in header:
+                    mime = header.split(":", 1)[1].split(";", 1)[0] or "image/jpeg"
+                raw_b64 = b64_data
+            parts.append({"inlineData": {"mimeType": mime, "data": raw_b64}})
+        if parts:
+            contents.append({"role": gem_role, "parts": parts})
+
+    if not contents:
+        contents.append({"role": "user", "parts": [{"text": "Hello"}]})
+
+    gen_cfg: dict[str, Any] = {
+        "temperature": temperature,
+        "maxOutputTokens": max(1024, max_tokens),
+    }
+    if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
+
+    base_payload: dict[str, Any] = {"contents": contents, "generationConfig": gen_cfg}
+    if system_parts:
+        base_payload["systemInstruction"] = {"parts": system_parts}
+
+    candidate_models: list[str] = []
+    for m in (cfg["model"], "gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"):
+        cleaned_m = m.replace("models/", "").strip()
+        if cleaned_m and cleaned_m not in candidate_models:
+            candidate_models.append(cleaned_m)
+
+    last_err = ""
+    for model_name in candidate_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={cfg['api_key']}"
+        payload = json.loads(json.dumps(base_payload))
+        if "2.5" in model_name:
+            payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}
+
+        resp = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, timeout=timeout)
+        if resp.status_code == 400 and "thinkingConfig" in payload["generationConfig"]:
+            payload["generationConfig"].pop("thinkingConfig", None)
+            resp = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, timeout=timeout)
+
+        if resp.status_code == 404:
+            last_err = f"HTTP 404 for {model_name}"
+            continue
+        if resp.status_code >= 400:
+            last_err = f"gemini API HTTP {resp.status_code}: {resp.text[:250]}"
+            if resp.status_code in (429, 503):
+                continue
+            raise RuntimeError(last_err)
+
+        data = resp.json()
+        cands = data.get("candidates") or []
+        parts_out: list[str] = []
+        if cands and isinstance(cands[0], dict):
+            c_content = cands[0].get("content") or {}
+            for part in c_content.get("parts") or []:
+                if isinstance(part, dict) and part.get("text"):
+                    parts_out.append(str(part["text"]))
+        content = "".join(parts_out).strip()
+        if content:
+            return {"message": {"content": content}, "provider": "gemini", "model": model_name}
+        last_err = f"Empty response from {model_name}: {str(data)[:200]}"
+
+    raise RuntimeError(last_err or "Gemini API failed to return a response.")
+
+
 def _call_cloud_chat(
     messages: list[dict[str, Any]],
     *,
@@ -336,6 +431,16 @@ def _call_cloud_chat(
     cfg = _get_cloud_llm_config()
     if not cfg:
         raise RuntimeError("No cloud LLM API key configured (set GROQ_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY).")
+
+    if cfg["provider"] == "gemini" and not (os.getenv("GEMINI_BASE_URL") or "").strip():
+        return _call_gemini_native(
+            cfg,
+            messages,
+            json_mode=json_mode,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+        )
 
     headers = {
         "Authorization": f"Bearer {cfg['api_key']}",
@@ -994,12 +1099,18 @@ def analyze_memory(statement: str, recent_context: str | None = None) -> dict[st
         raw_content = _read_response_content(response)
         logger.debug("Ollama raw memory analysis response: %s", raw_content)
     except Exception as exc:
-        logger.error("Ollama memory analysis failed: %s", exc)
+        logger.error("LLM memory analysis failed: %s", exc)
+        cloud = _get_cloud_llm_config()
+        reason_msg = (
+            f"Could not communicate with {cloud['provider']} ({exc})"
+            if cloud
+            else "Could not communicate with Ollama."
+        )
         return {
             "success": False,
-            "model_used": OLLAMA_MODEL,
+            "model_used": f"{cloud['provider']}:{cloud['model']}" if cloud else OLLAMA_MODEL,
             "error": str(exc),
-            "reason": "Could not communicate with Ollama.",
+            "reason": reason_msg,
         }
 
     data = _extract_json(raw_content)
@@ -1217,11 +1328,15 @@ def _format_direct_memory_response(
     mem_type: str,
     category_str: str,
     is_stored: bool,
+    error: str = "",
 ) -> str:
-    """Format a clean, concise fallback response without verbose temporary-storage boilerplate."""
+    """Format a clean, concise fallback response when LLM generation failed or returned empty."""
     clean_input = question.strip().strip('"').strip("'")
     if is_stored:
         return f'Got it — memory updated with "{clean_input}".'
+    if error and clean_input.lower().strip(" ?!.,") not in _GREETING_SET:
+        short_err = re.sub(r"\s+", " ", error).strip()[:160]
+        return f"AI model error: {short_err}"
     return "Hey! How can I help you today?"
 
 
