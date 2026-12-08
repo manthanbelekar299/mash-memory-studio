@@ -579,6 +579,70 @@ class TestMemoryEditAndNodeDescription:
         assert frozenset(("m_id", "m_exam1")) in edge_pairs
 
 
+class TestCloudLLMFallback:
+
+    @patch.dict("os.environ", {"GROQ_API_KEY": "gsk_test_123", "LLM_PROVIDER": "auto"}, clear=False)
+    @patch("ai.ollama_client._get_client")
+    def test_check_ollama_connection_falls_back_to_groq_when_ollama_offline(self, mock_get_client):
+        from ai.ollama_client import check_ollama_connection
+
+        mock_client = MagicMock()
+        mock_client.list.side_effect = ConnectionError("Ollama offline")
+        mock_get_client.return_value = mock_client
+
+        info = check_ollama_connection()
+        assert info["connected"] is True
+        assert info["model_found"] is True
+        assert info["provider"] == "groq"
+        assert "groq:" in info["model_used"]
+
+    @patch.dict("os.environ", {"GROQ_API_KEY": "gsk_test_123", "LLM_PROVIDER": "auto"}, clear=False)
+    @patch("ai.ollama_client.requests.post")
+    @patch("ai.ollama_client._get_client")
+    def test_chat_json_uses_groq_when_ollama_unreachable(self, mock_get_client, mock_post):
+        from ai.ollama_client import _chat_json
+
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = ConnectionError("Connection refused")
+        mock_get_client.return_value = mock_client
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": '{"extracted_memories": []}'}}]
+        }
+        mock_post.return_value = mock_resp
+
+        res = _chat_json([{"role": "user", "content": "hi"}])
+        assert res["provider"] == "groq"
+        assert res["message"]["content"] == '{"extracted_memories": []}'
+        assert mock_post.call_args.kwargs["json"]["response_format"] == {"type": "json_object"}
+
+    @patch.dict("os.environ", {"GEMINI_API_KEY": "gem_test_456", "GROQ_API_KEY": "", "LLM_PROVIDER": "auto"}, clear=False)
+    @patch("ai.ollama_client.requests.post")
+    @patch("ai.ollama_client._get_client")
+    def test_generate_baby_response_uses_gemini_multimodal_when_ollama_offline(self, mock_get_client, mock_post):
+        from ai.ollama_client import generate_baby_response
+
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = ConnectionError("Connection refused")
+        mock_get_client.return_value = mock_client
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": "Hello Manthan! That chart shows physics notes."}}]
+        }
+        mock_post.return_value = mock_resp
+
+        out = generate_baby_response("Describe this image", images=["AAAA"])
+        assert out["success"] is True
+        assert "physics notes" in out["response"]
+        sent_msgs = mock_post.call_args.kwargs["json"]["messages"]
+        assert any(isinstance(m.get("content"), list) for m in sent_msgs)
+
+
+
 
 
 

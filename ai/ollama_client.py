@@ -21,6 +21,7 @@ import re
 from typing import Any
 
 import ollama
+import requests
 
 logger = logging.getLogger(__name__)
 
@@ -251,6 +252,119 @@ def extract_temporal_metadata(text: str, now: datetime | None = None) -> dict[st
 def _get_client() -> ollama.Client:
     """Build an Ollama client from environment configuration."""
     return ollama.Client(host=OLLAMA_BASE_URL)
+
+
+def _get_cloud_llm_config() -> dict[str, str] | None:
+    """
+    Resolve an optional 24/7 cloud LLM backend (Groq, Google Gemini, or OpenAI-compatible).
+    Returns None if no cloud API key is configured.
+    """
+    preferred = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+    if preferred == "ollama":
+        return None
+
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    openai_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+
+    candidates: dict[str, dict[str, str]] = {}
+    if groq_key:
+        candidates["groq"] = {
+            "provider": "groq",
+            "api_key": groq_key,
+            "url": (os.getenv("GROQ_BASE_URL") or "https://api.groq.com/openai/v1/chat/completions").strip(),
+            "model": (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip(),
+        }
+    if gemini_key:
+        candidates["gemini"] = {
+            "provider": "gemini",
+            "api_key": gemini_key,
+            "url": (os.getenv("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions").strip(),
+            "model": (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip(),
+        }
+    if openai_key:
+        base = (os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").strip().rstrip("/")
+        url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        candidates["openai"] = {
+            "provider": "openai",
+            "api_key": openai_key,
+            "url": url,
+            "model": (os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip(),
+        }
+
+    if preferred in candidates:
+        return candidates[preferred]
+    for name in ("groq", "gemini", "openai"):
+        if name in candidates:
+            return candidates[name]
+    return None
+
+
+def _convert_messages_for_cloud(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert Ollama-style messages (including optional `images` base64 list) to OpenAI chat format."""
+    converted: list[dict[str, Any]] = []
+    for msg in messages:
+        role = str(msg.get("role") or "user")
+        content = str(msg.get("content") or "")
+        imgs = msg.get("images") or []
+        if imgs:
+            parts: list[dict[str, Any]] = [{"type": "text", "text": content}]
+            for img in imgs:
+                raw_b64 = str(img or "").strip()
+                if not raw_b64:
+                    continue
+                if raw_b64.startswith("data:"):
+                    img_url = raw_b64
+                else:
+                    img_url = f"data:image/jpeg;base64,{raw_b64}"
+                parts.append({"type": "image_url", "image_url": {"url": img_url}})
+            converted.append({"role": role, "content": parts})
+        else:
+            converted.append({"role": role, "content": content})
+    return converted
+
+
+def _call_cloud_chat(
+    messages: list[dict[str, Any]],
+    *,
+    json_mode: bool = False,
+    temperature: float = 0.3,
+    max_tokens: int = 512,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Invoke configured cloud LLM (Groq / Gemini / OpenAI-compatible) and return Ollama-shaped response."""
+    cfg = _get_cloud_llm_config()
+    if not cfg:
+        raise RuntimeError("No cloud LLM API key configured (set GROQ_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY).")
+
+    headers = {
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+    }
+    payload: dict[str, Any] = {
+        "model": cfg["model"],
+        "messages": _convert_messages_for_cloud(messages),
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    resp = requests.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
+    if resp.status_code >= 400 and json_mode:
+        # Retry once without response_format in case endpoint rejects json_object
+        payload_plain = {k: v for k, v in payload.items() if k != "response_format"}
+        resp = requests.post(cfg["url"], headers=headers, json=payload_plain, timeout=timeout)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"{cfg['provider']} API HTTP {resp.status_code}: {resp.text[:250]}")
+
+    data = resp.json()
+    choices = data.get("choices") or []
+    content = ""
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        content = str(msg.get("content") or "")
+    return {"message": {"content": content}, "provider": cfg["provider"], "model": cfg["model"]}
 
 
 def _build_messages(
@@ -680,35 +794,42 @@ def _read_response_content(response: Any) -> str:
 
 def _chat_json(messages: list[dict[str, str]]) -> Any:
     """
-    Call Ollama using JSON response mode when supported.
-
-    Uses tuned context/prediction caps and keep_alive so the local model stays
-    warm in memory across turns instead of cold-reloading.
+    Call Ollama using JSON response mode when supported, falling back to configured
+    24/7 cloud LLM (Groq / Gemini / OpenAI) if Ollama is unreachable.
     """
-    client = _get_client()
     opts = {"temperature": 0.0, "num_predict": 384, "num_ctx": 2048}
-    try:
-        return client.chat(
-            model=OLLAMA_MODEL,
-            messages=messages,
-            format="json",
-            options=opts,
-            keep_alive="15m",
-        )
-    except TypeError:
+    preferred = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+    if preferred not in {"groq", "gemini", "openai"}:
         try:
-            return client.chat(
-                model=OLLAMA_MODEL,
-                messages=messages,
-                format="json",
-                options=opts,
-            )
-        except TypeError:
-            return client.chat(
-                model=OLLAMA_MODEL,
-                messages=messages,
-                options=opts,
-            )
+            client = _get_client()
+            try:
+                return client.chat(
+                    model=OLLAMA_MODEL,
+                    messages=messages,
+                    format="json",
+                    options=opts,
+                    keep_alive="15m",
+                )
+            except TypeError:
+                try:
+                    return client.chat(
+                        model=OLLAMA_MODEL,
+                        messages=messages,
+                        format="json",
+                        options=opts,
+                    )
+                except TypeError:
+                    return client.chat(
+                        model=OLLAMA_MODEL,
+                        messages=messages,
+                        options=opts,
+                    )
+        except Exception as ollama_exc:
+            if _get_cloud_llm_config() is None:
+                raise
+            logger.info("Ollama unavailable (%s); using cloud LLM fallback for JSON analysis.", ollama_exc)
+
+    return _call_cloud_chat(messages, json_mode=True, temperature=0.0, max_tokens=512)
 
 
 def _heuristic_semantic_fallback(statement: str) -> dict[str, Any]:
@@ -1034,6 +1155,16 @@ def check_ollama_connection() -> dict[str, Any]:
             "error": "" if model_found else f"Model '{OLLAMA_MODEL}' not in {available}",
         }
     except Exception as exc:
+        cloud = _get_cloud_llm_config()
+        if cloud:
+            return {
+                "connected": True,
+                "model_found": True,
+                "model_used": f"{cloud['provider']}:{cloud['model']}",
+                "available_models": [f"{cloud['provider']}:{cloud['model']}"],
+                "provider": cloud["provider"],
+                "error": "",
+            }
         return {
             "connected": False,
             "model_found": False,
@@ -1314,18 +1445,32 @@ def _sanitize_time_greeting(text: str, day_period: str) -> str:
     return text
 
 
-def _call_chat_with_options(client: Any, messages: list[dict[str, Any]]) -> Any:
-    """Invoke Ollama chat with warm keep_alive & bounded generation, falling back for mocks/older clients."""
-    opts = {"temperature": 0.35, "num_predict": 420, "num_ctx": 3072}
-    try:
-        return client.chat(
-            model=OLLAMA_MODEL,
-            messages=messages,
-            options=opts,
-            keep_alive="15m",
-        )
-    except TypeError:
-        return client.chat(model=OLLAMA_MODEL, messages=messages)
+def _call_chat_with_options(
+    client: Any,
+    messages: list[dict[str, Any]],
+    temperature: float = 0.35,
+    max_tokens: int = 420,
+) -> Any:
+    """Invoke Ollama chat with warm keep_alive & bounded generation, falling back to cloud LLM if configured."""
+    opts = {"temperature": temperature, "num_predict": max_tokens, "num_ctx": 3072}
+    preferred = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+    if preferred not in {"groq", "gemini", "openai"} and client is not None:
+        try:
+            try:
+                return client.chat(
+                    model=OLLAMA_MODEL,
+                    messages=messages,
+                    options=opts,
+                    keep_alive="15m",
+                )
+            except TypeError:
+                return client.chat(model=OLLAMA_MODEL, messages=messages)
+        except Exception as ollama_exc:
+            if _get_cloud_llm_config() is None:
+                raise
+            logger.info("Ollama chat unreachable (%s); routing to cloud LLM fallback.", ollama_exc)
+
+    return _call_cloud_chat(messages, json_mode=False, temperature=temperature, max_tokens=max_tokens)
 
 
 def generate_baby_response(
@@ -1551,26 +1696,35 @@ def generate_memory_description(
     ]
 
     try:
-        client = _get_client()
+        preferred = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+        client = None if preferred in {"groq", "gemini", "openai"} else _get_client()
         opts = {"temperature": 0.2, "num_predict": 110, "num_ctx": 1536}
-        try:
-            response = client.chat(
-                model=OLLAMA_MODEL,
-                messages=messages,
-                options=opts,
-                keep_alive="15m",
-                think=False,
-            )
-        except TypeError:
+        if client is not None:
             try:
-                response = client.chat(
-                    model=OLLAMA_MODEL,
-                    messages=messages,
-                    options=opts,
-                    keep_alive="15m",
-                )
-            except TypeError:
-                response = client.chat(model=OLLAMA_MODEL, messages=messages)
+                try:
+                    response = client.chat(
+                        model=OLLAMA_MODEL,
+                        messages=messages,
+                        options=opts,
+                        keep_alive="15m",
+                        think=False,
+                    )
+                except TypeError:
+                    try:
+                        response = client.chat(
+                            model=OLLAMA_MODEL,
+                            messages=messages,
+                            options=opts,
+                            keep_alive="15m",
+                        )
+                    except TypeError:
+                        response = client.chat(model=OLLAMA_MODEL, messages=messages)
+            except Exception:
+                if _get_cloud_llm_config() is None:
+                    raise
+                response = _call_cloud_chat(messages, json_mode=False, temperature=0.2, max_tokens=110)
+        else:
+            response = _call_cloud_chat(messages, json_mode=False, temperature=0.2, max_tokens=110)
 
         desc = _read_response_content(response).strip()
         desc = re.sub(r"\s+", " ", desc).strip(' "\'')
