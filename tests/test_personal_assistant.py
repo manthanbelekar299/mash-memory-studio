@@ -804,6 +804,44 @@ class TestAuthAndProviderSwitcher:
         assert oll_data["configured_provider"] == "ollama"
         assert oll_data["active_model"] == "llama3.2:latest"
 
+    @patch.dict("os.environ", {"GROQ_API_KEY": "gsk_test_123", "GROQ_MODEL": "llama-3.3-70b-versatile", "GEMINI_API_KEY": "", "LLM_PROVIDER": "auto"}, clear=False)
+    @patch("ai.ollama_client.requests.get")
+    @patch("ai.ollama_client.requests.post")
+    @patch("ai.ollama_client._get_client")
+    def test_groq_404_discovers_available_model_automatically(self, mock_get_client, mock_post, mock_get):
+        from ai.ollama_client import _chat_json
+
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = ConnectionError("Ollama offline")
+        mock_get_client.return_value = mock_client
+
+        err_resp = MagicMock()
+        err_resp.status_code = 404
+        err_resp.text = '{"error":{"message":"The model `llama-3.3-70b-versatile` does not exist or you do not have access to it."}}'
+
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.text = "{}"
+        ok_resp.json.return_value = {
+            "choices": [{"message": {"content": '{"extracted_memories": []}'}}]
+        }
+        mock_post.side_effect = [err_resp, ok_resp]
+
+        models_resp = MagicMock()
+        models_resp.status_code = 200
+        models_resp.json.return_value = {
+            "data": [
+                {"id": "whisper-large-v3"},
+                {"id": "llama-3.1-8b-instant"},
+            ]
+        }
+        mock_get.return_value = models_resp
+
+        res = _chat_json([{"role": "user", "content": "my fav movie is interstellar"}])
+        assert res["provider"] == "groq"
+        assert res["model"] == "llama-3.1-8b-instant"
+        assert os.environ.get("GROQ_MODEL") == "llama-3.1-8b-instant"
+
 
 
 

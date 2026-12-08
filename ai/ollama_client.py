@@ -420,6 +420,131 @@ def _call_gemini_native(
     raise RuntimeError(last_err or "Gemini API failed to return a response.")
 
 
+_GROQ_PREFERRED_MODELS = [
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3-32b",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+]
+
+
+def _fetch_groq_models(api_key: str, chat_url: str = "") -> list[str]:
+    """Query Groq's /models endpoint to discover active chat models accessible to api_key."""
+    base = (chat_url or "https://api.groq.com/openai/v1/chat/completions").strip()
+    if base.endswith("/chat/completions"):
+        models_url = base[: -len("/chat/completions")] + "/models"
+    else:
+        models_url = base.rstrip("/") + "/models"
+
+    try:
+        resp = requests.get(
+            models_url,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            timeout=5,
+        )
+        if resp.status_code >= 400:
+            return []
+        payload = resp.json()
+        raw_items = payload.get("data") or []
+        excluded = ("whisper", "tts", "guard", "safeguard", "embed", "moderation")
+        active_ids: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "").strip()
+            if not mid:
+                continue
+            low = mid.lower()
+            if any(tok in low for tok in excluded):
+                continue
+            if mid not in active_ids:
+                active_ids.append(mid)
+
+        ordered: list[str] = [m for m in _GROQ_PREFERRED_MODELS if m in active_ids]
+        for mid in active_ids:
+            if mid not in ordered:
+                ordered.append(mid)
+        return ordered
+    except Exception:
+        return []
+
+
+def _call_openai_compat_chat(
+    cfg: dict[str, str],
+    messages: list[dict[str, Any]],
+    *,
+    json_mode: bool = False,
+    temperature: float = 0.3,
+    max_tokens: int = 512,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Invoke OpenAI-compatible cloud endpoint (Groq/OpenAI) with automatic model fallback on 404."""
+    headers = {
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+    }
+    converted_messages = _convert_messages_for_cloud(messages)
+    candidate_models: list[str] = [cfg["model"]]
+    discovered_loaded = False
+    last_err = ""
+    idx = 0
+
+    while idx < len(candidate_models):
+        model_name = candidate_models[idx]
+        idx += 1
+
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": converted_messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        resp = requests.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
+        body_low = (resp.text or "").lower()
+        is_model_err = resp.status_code == 404 or (
+            resp.status_code == 400
+            and any(tok in body_low for tok in ("does not exist", "do not have access", "decommissioned", "model_not_found"))
+        )
+
+        if resp.status_code >= 400 and json_mode and not is_model_err:
+            # Retry once without response_format in case endpoint rejects json_object
+            payload_plain = {k: v for k, v in payload.items() if k != "response_format"}
+            resp = requests.post(cfg["url"], headers=headers, json=payload_plain, timeout=timeout)
+            body_low = (resp.text or "").lower()
+            is_model_err = resp.status_code == 404 or (
+                resp.status_code == 400
+                and any(tok in body_low for tok in ("does not exist", "do not have access", "decommissioned", "model_not_found"))
+            )
+
+        if resp.status_code >= 400:
+            last_err = f"{cfg['provider']} API HTTP {resp.status_code}: {resp.text[:250]}"
+            if is_model_err or resp.status_code in (429, 503):
+                if cfg["provider"] == "groq" and not discovered_loaded:
+                    discovered_loaded = True
+                    for m in _fetch_groq_models(cfg["api_key"], cfg["url"]) + _GROQ_PREFERRED_MODELS:
+                        if m and m not in candidate_models:
+                            candidate_models.append(m)
+                continue
+            raise RuntimeError(last_err)
+
+        data = resp.json()
+        choices = data.get("choices") or []
+        content = ""
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            content = str(msg.get("content") or "")
+        if cfg["provider"] == "groq" and model_name != cfg["model"]:
+            os.environ["GROQ_MODEL"] = model_name
+        return {"message": {"content": content}, "provider": cfg["provider"], "model": model_name}
+
+    raise RuntimeError(last_err or f"{cfg['provider']} API failed across available models.")
+
+
 def _call_cloud_chat(
     messages: list[dict[str, Any]],
     *,
@@ -433,44 +558,63 @@ def _call_cloud_chat(
     if not cfg:
         raise RuntimeError("No cloud LLM API key configured (set GROQ_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY).")
 
-    if cfg["provider"] == "gemini" and not (os.getenv("GEMINI_BASE_URL") or "").strip():
-        return _call_gemini_native(
-            cfg,
-            messages,
-            json_mode=json_mode,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=timeout,
-        )
+    preferred = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+    if preferred in {"groq", "gemini", "openai"}:
+        configs = [cfg]
+    else:
+        configs = []
+        groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+        gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+        openai_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+        if groq_key:
+            configs.append({
+                "provider": "groq",
+                "api_key": groq_key,
+                "url": (os.getenv("GROQ_BASE_URL") or "https://api.groq.com/openai/v1/chat/completions").strip(),
+                "model": (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip(),
+            })
+        if gemini_key:
+            configs.append({
+                "provider": "gemini",
+                "api_key": gemini_key,
+                "url": (os.getenv("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions").strip(),
+                "model": (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip(),
+            })
+        if openai_key:
+            base = (os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").strip().rstrip("/")
+            url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+            configs.append({
+                "provider": "openai",
+                "api_key": openai_key,
+                "url": url,
+                "model": (os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip(),
+            })
 
-    headers = {
-        "Authorization": f"Bearer {cfg['api_key']}",
-        "Content-Type": "application/json",
-    }
-    payload: dict[str, Any] = {
-        "model": cfg["model"],
-        "messages": _convert_messages_for_cloud(messages),
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-    if json_mode:
-        payload["response_format"] = {"type": "json_object"}
+    last_exc: Exception | None = None
+    for candidate_cfg in configs:
+        try:
+            if candidate_cfg["provider"] == "gemini" and not (os.getenv("GEMINI_BASE_URL") or "").strip():
+                return _call_gemini_native(
+                    candidate_cfg,
+                    messages,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                )
+            return _call_openai_compat_chat(
+                candidate_cfg,
+                messages,
+                json_mode=json_mode,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+            )
+        except Exception as exc:
+            last_exc = exc
+            continue
 
-    resp = requests.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
-    if resp.status_code >= 400 and json_mode:
-        # Retry once without response_format in case endpoint rejects json_object
-        payload_plain = {k: v for k, v in payload.items() if k != "response_format"}
-        resp = requests.post(cfg["url"], headers=headers, json=payload_plain, timeout=timeout)
-    if resp.status_code >= 400:
-        raise RuntimeError(f"{cfg['provider']} API HTTP {resp.status_code}: {resp.text[:250]}")
-
-    data = resp.json()
-    choices = data.get("choices") or []
-    content = ""
-    if choices and isinstance(choices[0], dict):
-        msg = choices[0].get("message") or {}
-        content = str(msg.get("content") or "")
-    return {"message": {"content": content}, "provider": cfg["provider"], "model": cfg["model"]}
+    raise last_exc or RuntimeError("Cloud LLM request failed.")
 
 
 def _build_messages(
@@ -1308,7 +1452,7 @@ def get_provider_capabilities() -> dict[str, Any]:
 
     groq_cur = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
     groq_models = []
-    for m in (groq_cur, "llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+    for m in (groq_cur, *_GROQ_PREFERRED_MODELS):
         if m and m not in groq_models:
             groq_models.append(m)
 
