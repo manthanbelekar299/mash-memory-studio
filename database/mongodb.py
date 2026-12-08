@@ -52,11 +52,16 @@ from pymongo.errors import (
     ServerSelectionTimeoutError,
 )
 
-from database.local_store import LocalMongoClient
+from database.local_store import LocalMongoClient, get_default_local_db_path
 
 _REAL_MONGO_CLIENT = MongoClient
 _MONGO_DOWN_CACHE: dict[str, float] = {}
 _MONGO_RETRY_COOLDOWN_SECONDS = 15.0
+_SHARED_MONGO_CLIENTS: dict[str, MongoClient] = {}
+_SHARED_MONGO_VERIFIED: dict[str, float] = {}
+_SHARED_INDEXED_DBS: set[tuple[str, str]] = set()
+_SHARED_LOCAL_CLIENTS: dict[str, LocalMongoClient] = {}
+_PING_CACHE_SECONDS = 30.0
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -112,6 +117,7 @@ class MemoryDatabase:
         self._db_name = db_name or MONGODB_DB
         self._allow_local_fallback = allow_local_fallback
         self._using_local_fallback = False
+        self._client_is_shared = False
         self._client: Optional[MongoClient] = None
         self._collection: Optional[Collection] = None
         self._temporary_collection: Optional[Collection] = None
@@ -144,11 +150,20 @@ class MemoryDatabase:
         self._sessions_collection = db["sessions"]
 
     def _connect_local_fallback(self) -> None:
-        self._client = LocalMongoClient()
+        db_path = get_default_local_db_path()
+        client = _SHARED_LOCAL_CLIENTS.get(db_path)
+        if client is None:
+            client = LocalMongoClient(db_path=db_path)
+            _SHARED_LOCAL_CLIENTS[db_path] = client
+        self._client = client
+        self._client_is_shared = True
         self._using_local_fallback = True
         self._bind_collections(self._client[self._db_name])
-        self._ensure_indexes()
-        logger.warning(
+        db_key = (f"local://{db_path}", self._db_name)
+        if db_key not in _SHARED_INDEXED_DBS:
+            self._ensure_indexes()
+            _SHARED_INDEXED_DBS.add(db_key)
+        logger.debug(
             "MongoDB unreachable (%s); using persistent local SQLite store for %s.",
             self._uri,
             self._db_name,
@@ -185,23 +200,49 @@ class MemoryDatabase:
         timeout_ms = 400 if (unpatched_client and is_local) else 5000
 
         try:
-            self._client = MongoClient(
-                self._uri,
-                serverSelectionTimeoutMS=timeout_ms,
-            )
-            self._client.admin.command("ping")
+            if unpatched_client:
+                pooled = _SHARED_MONGO_CLIENTS.get(self._uri)
+                if pooled is None:
+                    pooled = MongoClient(
+                        self._uri,
+                        serverSelectionTimeoutMS=timeout_ms,
+                    )
+                    _SHARED_MONGO_CLIENTS[self._uri] = pooled
+                self._client = pooled
+                self._client_is_shared = True
+                now_mono = time.monotonic()
+                if (now_mono - _SHARED_MONGO_VERIFIED.get(self._uri, 0.0)) >= _PING_CACHE_SECONDS:
+                    self._client.admin.command("ping")
+                    _SHARED_MONGO_VERIFIED[self._uri] = now_mono
+            else:
+                self._client = MongoClient(
+                    self._uri,
+                    serverSelectionTimeoutMS=timeout_ms,
+                )
+                self._client_is_shared = False
+                self._client.admin.command("ping")
+
             _MONGO_DOWN_CACHE.pop(self._uri, None)
             self._using_local_fallback = False
             self._bind_collections(self._client[self._db_name])
-            self._ensure_indexes()
-            logger.info("Connected to MongoDB: %s / %s", self._uri, self._db_name)
+
+            db_key = (self._uri, self._db_name)
+            if not unpatched_client or db_key not in _SHARED_INDEXED_DBS:
+                self._ensure_indexes()
+                if unpatched_client:
+                    _SHARED_INDEXED_DBS.add(db_key)
+            logger.debug("Connected to MongoDB: %s / %s", self._uri, self._db_name)
         except (ConnectionFailure, ServerSelectionTimeoutError) as exc:
+            if unpatched_client:
+                _SHARED_MONGO_CLIENTS.pop(self._uri, None)
+                _SHARED_MONGO_VERIFIED.pop(self._uri, None)
             if self._client is not None:
                 try:
                     self._client.close()
                 except Exception:
                     pass
                 self._client = None
+            self._client_is_shared = False
             if unpatched_client:
                 _MONGO_DOWN_CACHE[self._uri] = time.monotonic()
             if self._fallback_allowed():
@@ -211,10 +252,12 @@ class MemoryDatabase:
             raise
 
     def close(self) -> None:
-        """Close the MongoDB connection."""
+        """Close the MongoDB connection (or release handle if using shared connection pool)."""
         if self._client:
-            self._client.close()
+            if not self._client_is_shared:
+                self._client.close()
             self._client = None
+            self._client_is_shared = False
             self._using_local_fallback = False
             self._collection = None
             self._temporary_collection = None
@@ -1993,11 +2036,26 @@ def check_mongodb_connection(
     _db = db_name or MONGODB_DB
     safe_uri = re.sub(r"(://[^:/@]+:)[^@]+(@)", r"\1***\2", _uri)
     is_local = "localhost" in _uri.lower() or "127.0.0.1" in _uri.lower()
-    timeout_ms = 400 if (MongoClient is _REAL_MONGO_CLIENT and is_local) else 5000
+    unpatched = MongoClient is _REAL_MONGO_CLIENT
+    timeout_ms = 400 if (unpatched and is_local) else 5000
     try:
+        if unpatched:
+            pooled = _SHARED_MONGO_CLIENTS.get(_uri)
+            if pooled is not None and (time.monotonic() - _SHARED_MONGO_VERIFIED.get(_uri, 0.0)) < _PING_CACHE_SECONDS:
+                return {"connected": True, "uri": safe_uri, "db_name": _db, "error": ""}
+            if pooled is None:
+                pooled = MongoClient(_uri, serverSelectionTimeoutMS=timeout_ms)
+                _SHARED_MONGO_CLIENTS[_uri] = pooled
+            pooled.admin.command("ping")
+            _SHARED_MONGO_VERIFIED[_uri] = time.monotonic()
+            return {"connected": True, "uri": safe_uri, "db_name": _db, "error": ""}
+
         client = MongoClient(_uri, serverSelectionTimeoutMS=timeout_ms)
         client.admin.command("ping")
         client.close()
         return {"connected": True, "uri": safe_uri, "db_name": _db, "error": ""}
     except Exception as exc:
+        if unpatched:
+            _SHARED_MONGO_CLIENTS.pop(_uri, None)
+            _SHARED_MONGO_VERIFIED.pop(_uri, None)
         return {"connected": False, "uri": safe_uri, "db_name": _db, "error": str(exc)}

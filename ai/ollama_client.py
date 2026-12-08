@@ -18,12 +18,19 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any
 
 import ollama
 import requests
 
 logger = logging.getLogger(__name__)
+
+_ORIG_REQUESTS_POST = requests.post
+_ORIG_REQUESTS_GET = requests.get
+_HTTP_SESSION = requests.Session()
+_OLLAMA_OFFLINE_CACHE: dict[str, float] = {}
+_OLLAMA_OFFLINE_TTL_SECONDS = 45.0
 
 OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "llama3.2:latest")
 OLLAMA_BASE_URL: str = os.getenv("OLLAMA_HOST", os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"))
@@ -255,6 +262,39 @@ def _get_client() -> ollama.Client:
     return ollama.Client(host=OLLAMA_BASE_URL)
 
 
+_ORIG_GET_CLIENT = _get_client
+
+
+def _post_http(url: str, *, headers: dict[str, str] | None = None, json: Any = None, timeout: int = 30) -> Any:
+    """Reuse keep-alive HTTPS connections while staying transparent to requests.post mocks."""
+    if requests.post is _ORIG_REQUESTS_POST:
+        return _HTTP_SESSION.post(url, headers=headers, json=json, timeout=timeout)
+    return requests.post(url, headers=headers, json=json, timeout=timeout)
+
+
+def _get_http(url: str, *, headers: dict[str, str] | None = None, timeout: int = 5) -> Any:
+    """Reuse keep-alive HTTPS connections while staying transparent to requests.get mocks."""
+    if requests.get is _ORIG_REQUESTS_GET:
+        return _HTTP_SESSION.get(url, headers=headers, timeout=timeout)
+    return requests.get(url, headers=headers, timeout=timeout)
+
+
+def _ollama_recently_offline() -> bool:
+    if _get_client is not _ORIG_GET_CLIENT:
+        return False
+    last_down = _OLLAMA_OFFLINE_CACHE.get(OLLAMA_BASE_URL, 0.0)
+    return (time.monotonic() - last_down) < _OLLAMA_OFFLINE_TTL_SECONDS
+
+
+def _mark_ollama_offline() -> None:
+    if _get_client is _ORIG_GET_CLIENT:
+        _OLLAMA_OFFLINE_CACHE[OLLAMA_BASE_URL] = time.monotonic()
+
+
+def _clear_ollama_offline() -> None:
+    _OLLAMA_OFFLINE_CACHE.pop(OLLAMA_BASE_URL, None)
+
+
 def _get_cloud_llm_config() -> dict[str, str] | None:
     """
     Resolve an optional 24/7 cloud LLM backend (Groq, Google Gemini, or OpenAI-compatible).
@@ -390,10 +430,10 @@ def _call_gemini_native(
         if "2.5" in model_name:
             payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}
 
-        resp = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, timeout=timeout)
+        resp = _post_http(url, headers={"Content-Type": "application/json"}, json=payload, timeout=timeout)
         if resp.status_code == 400 and "thinkingConfig" in payload["generationConfig"]:
             payload["generationConfig"].pop("thinkingConfig", None)
-            resp = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, timeout=timeout)
+            resp = _post_http(url, headers={"Content-Type": "application/json"}, json=payload, timeout=timeout)
 
         if resp.status_code == 404:
             last_err = f"HTTP 404 for {model_name}"
@@ -439,7 +479,7 @@ def _fetch_groq_models(api_key: str, chat_url: str = "") -> list[str]:
         models_url = base.rstrip("/") + "/models"
 
     try:
-        resp = requests.get(
+        resp = _get_http(
             models_url,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             timeout=5,
@@ -504,7 +544,7 @@ def _call_openai_compat_chat(
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        resp = requests.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
+        resp = _post_http(cfg["url"], headers=headers, json=payload, timeout=timeout)
         body_low = (resp.text or "").lower()
         is_model_err = resp.status_code == 404 or (
             resp.status_code == 400
@@ -514,7 +554,7 @@ def _call_openai_compat_chat(
         if resp.status_code >= 400 and json_mode and not is_model_err:
             # Retry once without response_format in case endpoint rejects json_object
             payload_plain = {k: v for k, v in payload.items() if k != "response_format"}
-            resp = requests.post(cfg["url"], headers=headers, json=payload_plain, timeout=timeout)
+            resp = _post_http(cfg["url"], headers=headers, json=payload_plain, timeout=timeout)
             body_low = (resp.text or "").lower()
             is_model_err = resp.status_code == 404 or (
                 resp.status_code == 400
@@ -1049,11 +1089,13 @@ def _chat_json(messages: list[dict[str, str]]) -> Any:
     """
     opts = {"temperature": 0.0, "num_predict": 384, "num_ctx": 2048}
     preferred = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
-    if preferred not in {"groq", "gemini", "openai"}:
+    if preferred not in {"groq", "gemini", "openai"} and not (
+        _ollama_recently_offline() and _get_cloud_llm_config() is not None
+    ):
         try:
             client = _get_client()
             try:
-                return client.chat(
+                res = client.chat(
                     model=OLLAMA_MODEL,
                     messages=messages,
                     format="json",
@@ -1062,19 +1104,22 @@ def _chat_json(messages: list[dict[str, str]]) -> Any:
                 )
             except TypeError:
                 try:
-                    return client.chat(
+                    res = client.chat(
                         model=OLLAMA_MODEL,
                         messages=messages,
                         format="json",
                         options=opts,
                     )
                 except TypeError:
-                    return client.chat(
+                    res = client.chat(
                         model=OLLAMA_MODEL,
                         messages=messages,
                         options=opts,
                     )
+            _clear_ollama_offline()
+            return res
         except Exception as ollama_exc:
+            _mark_ollama_offline()
             if _get_cloud_llm_config() is None:
                 raise
             logger.info("Ollama unavailable (%s); using cloud LLM fallback for JSON analysis.", ollama_exc)
@@ -1418,6 +1463,8 @@ def _persist_env_updates(updates: dict[str, str]) -> None:
 
 def probe_local_ollama() -> dict[str, Any]:
     """Check whether a local/configured Ollama daemon is currently reachable."""
+    if _ollama_recently_offline():
+        return {"available": False, "models": [], "error": "Ollama unreachable (cached)."}
     try:
         models_response = _get_client().list()
         if isinstance(models_response, dict):
@@ -1433,8 +1480,10 @@ def probe_local_ollama() -> dict[str, Any]:
                 name = getattr(model, "model", None) or getattr(model, "name", None)
             if name:
                 available.append(str(name))
+        _clear_ollama_offline()
         return {"available": True, "models": available, "error": ""}
     except Exception as exc:
+        _mark_ollama_offline()
         return {"available": False, "models": [], "error": str(exc)}
 
 
@@ -1905,18 +1954,25 @@ def _call_chat_with_options(
     """Invoke Ollama chat with warm keep_alive & bounded generation, falling back to cloud LLM if configured."""
     opts = {"temperature": temperature, "num_predict": max_tokens, "num_ctx": 3072}
     preferred = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
-    if preferred not in {"groq", "gemini", "openai"} and client is not None:
+    if (
+        preferred not in {"groq", "gemini", "openai"}
+        and client is not None
+        and not (_ollama_recently_offline() and _get_cloud_llm_config() is not None)
+    ):
         try:
             try:
-                return client.chat(
+                res = client.chat(
                     model=OLLAMA_MODEL,
                     messages=messages,
                     options=opts,
                     keep_alive="15m",
                 )
             except TypeError:
-                return client.chat(model=OLLAMA_MODEL, messages=messages)
+                res = client.chat(model=OLLAMA_MODEL, messages=messages)
+            _clear_ollama_offline()
+            return res
         except Exception as ollama_exc:
+            _mark_ollama_offline()
             if _get_cloud_llm_config() is None:
                 raise
             logger.info("Ollama chat unreachable (%s); routing to cloud LLM fallback.", ollama_exc)

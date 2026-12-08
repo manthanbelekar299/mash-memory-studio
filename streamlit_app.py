@@ -96,7 +96,7 @@ if not show_legacy:
         }
     </style>""", unsafe_allow_html=True)
 
-    components.iframe("http://127.0.0.1:8000/?v=24", height=1000, scrolling=False)
+    components.iframe("http://127.0.0.1:8000/?v=25", height=1000, scrolling=False)
     st.stop()
 
 # ---------------------------------------------------------------------------

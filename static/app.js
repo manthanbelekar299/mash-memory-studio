@@ -78,13 +78,17 @@ document.addEventListener('DOMContentLoaded', async () => {
   init3DOrb();
   initGraphSimulation();
   refreshStatus();
-  setInterval(refreshStatus, 15000);
+  setInterval(() => {
+    if (!document.hidden) refreshStatus();
+  }, 30000);
   loadMemories();
   loadConversations();
   startSideRailClock();
   loadAssistantBriefing();
-  loadGraph();
-  loadTelemetry();
+  setTimeout(() => {
+    loadGraph();
+    loadTelemetry();
+  }, 1200);
   if (document.getElementById('collectionsGrid')) {
     loadCollections('projects');
   }
