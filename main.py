@@ -89,9 +89,16 @@ def _print_startup_status() -> None:
     print("=" * 60 + "\n")
 
 
-def _store_long_term_memory(memory_text: str, analysis: dict[str, Any], decision: dict[str, Any]) -> dict[str, Any]:
+def _store_long_term_memory(
+    memory_text: str,
+    analysis: dict[str, Any],
+    decision: dict[str, Any],
+    user_id: str = "default_user",
+) -> dict[str, Any]:
     """Store one approved memory document in MongoDB with contradiction & intention fulfillment checking."""
+    resolved_user_id = (user_id or "default_user").strip() or "default_user"
     document = build_memory_document(memory_text, analysis, decision)
+    document["user_id"] = resolved_user_id
     db = MemoryDatabase()
 
     try:
@@ -111,7 +118,11 @@ def _store_long_term_memory(memory_text: str, analysis: dict[str, Any], decision
         conflict = None
         if hasattr(db, "detect_contradiction"):
             try:
-                res = db.detect_contradiction(memory_text, category=analysis.get("category", ""))
+                res = db.detect_contradiction(
+                    memory_text,
+                    category=analysis.get("category", ""),
+                    user_id=resolved_user_id,
+                )
                 if isinstance(res, dict) and "_id" in res:
                     conflict = res
             except Exception:
@@ -153,6 +164,7 @@ def _store_long_term_memory(memory_text: str, analysis: dict[str, Any], decision
 def process_input(
     user_input: str,
     recent_context: str | None = None,
+    user_id: str = "default_user",
 ) -> dict[str, Any]:
     """
     Run the universal memory pipeline on user input.
@@ -249,7 +261,7 @@ def process_input(
             cand_eval["usefulness_score"] = cand.get("usefulness_score")
 
         if cand_decision["is_longterm"]:
-            storage = _store_long_term_memory(cand_text, cand, cand_decision)
+            storage = _store_long_term_memory(cand_text, cand, cand_decision, user_id=user_id)
             cand_eval["storage"] = storage
             cand_eval["stored"] = storage["stored"]
             cand_eval["mongodb_status"] = storage["status"]

@@ -653,6 +653,156 @@ class TestCloudLLMFallback:
         assert "***" in masked["uri"]
 
 
+class TestAuthAndProviderSwitcher:
+
+    def test_auth_register_login_me_logout_cycle(self, tmp_path):
+        from database.local_store import LocalMongoClient
+
+        local_client = LocalMongoClient(db_path=str(tmp_path / "auth_test.db"))
+        mock_db = MemoryDatabase()
+        mock_db._client = local_client
+        mock_db._bind_collections(local_client["test_db"])
+
+        with patch("api._db", return_value=mock_db):
+            with patch.object(mock_db, "close", lambda: None):
+                reg = client.post("/auth/register", json={
+                    "username": "manthan299",
+                    "password": "mysecretpassword",
+                    "display_name": "Manthan",
+                })
+                assert reg.status_code == 201
+                reg_data = reg.json()
+                assert reg_data["success"] is True
+                assert reg_data["user"]["username"] == "manthan299"
+                assert reg_data["user"]["display_name"] == "Manthan"
+                token = reg_data["token"]
+                uid = reg_data["user"]["user_id"]
+                assert uid.startswith("u_manthan299_")
+
+                # Duplicate username must fail with 409
+                dup = client.post("/auth/register", json={
+                    "username": "Manthan299",
+                    "password": "anotherpassword",
+                })
+                assert dup.status_code == 409
+
+                # Wrong password must fail with 401
+                bad_login = client.post("/auth/login", json={
+                    "username": "manthan299",
+                    "password": "wrongpassword",
+                })
+                assert bad_login.status_code == 401
+
+                # Valid login returns fresh session token for same user_id
+                good_login = client.post("/auth/login", json={
+                    "username": "manthan299",
+                    "password": "mysecretpassword",
+                })
+                assert good_login.status_code == 200
+                login_token = good_login.json()["token"]
+                assert good_login.json()["user"]["user_id"] == uid
+
+                # /auth/me resolves bearer token
+                me = client.get("/auth/me", headers={"Authorization": f"Bearer {login_token}"})
+                assert me.status_code == 200
+                assert me.json()["authenticated"] is True
+                assert me.json()["user"]["username"] == "manthan299"
+
+                # /auth/logout invalidates the token
+                out = client.post("/auth/logout", headers={"Authorization": f"Bearer {login_token}"})
+                assert out.status_code == 200
+                assert out.json()["revoked"] is True
+
+                me_after = client.get("/auth/me", headers={"Authorization": f"Bearer {login_token}"})
+                assert me_after.status_code == 200
+                assert me_after.json()["authenticated"] is False
+
+                # Original token still valid until logged out
+                me_first = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+                assert me_first.json()["authenticated"] is True
+
+    def test_memories_and_graph_isolate_by_user_id(self, tmp_path):
+        from database.local_store import LocalMongoClient
+
+        local_client = LocalMongoClient(db_path=str(tmp_path / "iso_test.db"))
+        mock_db = MemoryDatabase()
+        mock_db._client = local_client
+        mock_db._bind_collections(local_client["test_db"])
+
+        mock_db.insert_analyzed_memory({
+            "memory_text": "Alice loves watercolor painting",
+            "memory_type": "SEMANTIC",
+            "long_term_beneficial": True,
+            "importance_score": 0.9,
+            "persistence_score": 0.9,
+            "usefulness_score": 0.9,
+            "final_score": 0.9,
+            "decision": "LONG_TERM",
+            "reason": "Identity preference",
+            "user_id": "u_alice",
+        })
+        mock_db.insert_analyzed_memory({
+            "memory_text": "Bob has a GATE exam tomorrow",
+            "memory_type": "EPISODIC",
+            "long_term_beneficial": True,
+            "importance_score": 0.9,
+            "persistence_score": 0.9,
+            "usefulness_score": 0.9,
+            "final_score": 0.9,
+            "decision": "LONG_TERM",
+            "reason": "Upcoming schedule",
+            "user_id": "u_bob",
+        })
+
+        with patch("api._db", return_value=mock_db):
+            with patch.object(mock_db, "close", lambda: None):
+                res_alice = client.get("/memories", params={"user_id": "u_alice"})
+                assert res_alice.status_code == 200
+                assert res_alice.json()["count"] == 1
+                assert "Alice" in res_alice.json()["items"][0]["content"]
+
+                graph_bob = client.get("/memory/graph", params={"user_id": "u_bob"})
+                assert graph_bob.status_code == 200
+                labels = [n["label"] for n in graph_bob.json()["nodes"]]
+                assert len(labels) == 1
+                assert "Bob" in labels[0]
+
+                stats_alice = client.get("/analytics", params={"user_id": "u_alice"})
+                assert stats_alice.status_code == 200
+                assert stats_alice.json()["total_memories"] == 1
+
+    @patch.dict("os.environ", {"GEMINI_API_KEY": "gem_test_key", "LLM_PROVIDER": "auto"}, clear=False)
+    @patch("ai.ollama_client._get_client")
+    @patch("ai.ollama_client._persist_env_updates")
+    def test_models_select_switches_between_ollama_and_gemini(self, _mock_persist, mock_get_client):
+        mock_client = MagicMock()
+        mock_client.list.return_value = {"models": [{"name": "llama3.2:latest"}, {"name": "qwen2.5:7b"}]}
+        mock_get_client.return_value = mock_client
+
+        info_res = client.get("/models")
+        assert info_res.status_code == 200
+        info = info_res.json()
+        assert info["ollama_available"] is True
+        assert info["gemini_available"] is True
+        assert "llama3.2:latest" in info["ollama_models"]
+
+        # Switch explicitly to Google Gemini
+        sw_gem = client.post("/models/select", json={"provider": "gemini", "model": "gemini-2.5-flash"})
+        assert sw_gem.status_code == 200
+        gem_data = sw_gem.json()
+        assert gem_data["active_provider"] == "gemini"
+        assert gem_data["configured_provider"] == "gemini"
+        assert "gemini-2.5-flash" in gem_data["active_model"]
+
+        # Switch back to Local Ollama on this PC
+        sw_oll = client.post("/models/select", json={"provider": "ollama", "model": "llama3.2:latest"})
+        assert sw_oll.status_code == 200
+        oll_data = sw_oll.json()
+        assert oll_data["active_provider"] == "ollama"
+        assert oll_data["configured_provider"] == "ollama"
+        assert oll_data["active_model"] == "llama3.2:latest"
+
+
 
 
 

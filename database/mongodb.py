@@ -33,9 +33,12 @@ Environment variables:
     MONGODB_COLLECTION — collection name (default: memories)
 """
 
+import hashlib
+import hmac
 import logging
 import os
 import re
+import secrets
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
@@ -116,6 +119,8 @@ class MemoryDatabase:
         self._messages_collection: Optional[Collection] = None
         self._relationships_collection: Optional[Collection] = None
         self._logs_collection: Optional[Collection] = None
+        self._users_collection: Optional[Collection] = None
+        self._sessions_collection: Optional[Collection] = None
 
     # ── Context manager ────────────────────────────────────────────────────
 
@@ -135,6 +140,8 @@ class MemoryDatabase:
         self._messages_collection = db["messages"]
         self._relationships_collection = db["relationships"]
         self._logs_collection = db["processing_logs"]
+        self._users_collection = db["users"]
+        self._sessions_collection = db["sessions"]
 
     def _connect_local_fallback(self) -> None:
         self._client = LocalMongoClient()
@@ -215,6 +222,8 @@ class MemoryDatabase:
             self._messages_collection = None
             self._relationships_collection = None
             self._logs_collection = None
+            self._users_collection = None
+            self._sessions_collection = None
             logger.info("MongoDB connection closed.")
 
     @property
@@ -253,6 +262,11 @@ class MemoryDatabase:
                 self._relationships_collection.create_index([("source", 1), ("target", 1)])
             if self._logs_collection is not None:
                 self._logs_collection.create_index([("created_at", DESCENDING)])
+            if self._users_collection is not None:
+                self._users_collection.create_index("username_lower")
+                self._users_collection.create_index("user_id")
+            if self._sessions_collection is not None:
+                self._sessions_collection.create_index("token")
             logger.debug("MongoDB indexes ensured.")
         except OperationFailure as exc:
             # Non-fatal — log and continue
@@ -793,9 +807,12 @@ class MemoryDatabase:
         normalized = self._normalize_analysis_document(document)
 
         try:
-            # 1. Exact Duplicate Detection
+            # 1. Exact Duplicate Detection (scoped per user_id)
             duplicate = self._collection.find_one(
-                {"normalized_text": normalized["normalized_text"]}
+                {
+                    "normalized_text": normalized["normalized_text"],
+                    "user_id": normalized.get("user_id", "default_user"),
+                }
             )
             if duplicate:
                 now = datetime.now(timezone.utc).isoformat()
@@ -934,12 +951,12 @@ class MemoryDatabase:
             "time_left_label": time_left_label,
         }
 
-    def get_graph(self, limit: int = 250) -> dict:
+    def get_graph(self, limit: int = 250, user_id: Optional[str] = None) -> dict:
         """Build a graph solely from persisted memories and relationships."""
         from ai.ollama_client import extract_temporal_metadata
 
         self._require_connection()
-        memories = self.get_all_memories(limit=limit)
+        memories = self.get_all_memories(limit=limit, user_id=user_id)
         now_local = datetime.now().astimezone()
         nodes = []
         edges = []
@@ -974,7 +991,7 @@ class MemoryDatabase:
 
         if self._temporary_collection is not None:
             try:
-                for temp_mem in self.get_temporary_memories(limit=max(1, limit // 4)):
+                for temp_mem in self.get_temporary_memories(limit=max(1, limit // 4), user_id=user_id):
                     tid = temp_mem["_id"]
                     if tid not in node_ids:
                         node_ids.add(tid)
@@ -1005,6 +1022,8 @@ class MemoryDatabase:
                 for relation in rel_col.find().limit(limit):
                     source, target = relation.get("source"), relation.get("target")
                     if source and target:
+                        if user_id and (str(source) not in node_ids or str(target) not in node_ids):
+                            continue
                         edges.append({"source": str(source), "target": str(target),
                                       "relationship": relation.get("relationship", "related")})
             except Exception:
@@ -1156,6 +1175,7 @@ class MemoryDatabase:
         self,
         memory_type: str,
         limit: int = 50,
+        user_id: Optional[str] = None,
     ) -> list[dict]:
         """
         Retrieve memories filtered by memory_type, most recent first.
@@ -1164,6 +1184,7 @@ class MemoryDatabase:
         ----------
         memory_type : str — SEMANTIC | EPISODIC | PROCEDURAL
         limit       : int — maximum number of results (default 50)
+        user_id     : str, optional — filter to a specific user
         """
         self._require_connection()
         memory_type_upper = (memory_type or "").strip().upper()
@@ -1171,9 +1192,12 @@ class MemoryDatabase:
             raise ValueError(f"Invalid memory_type: {memory_type!r}")
 
         try:
+            query: dict = {"memory_type": memory_type_upper}
+            if user_id:
+                query["user_id"] = user_id
             cursor = (
                 self._collection
-                .find({"memory_type": memory_type_upper})
+                .find(query)
                 .sort("created_at", DESCENDING)
                 .limit(limit)
             )
@@ -1186,13 +1210,14 @@ class MemoryDatabase:
             logger.error("Error querying by type %s: %s", memory_type_upper, exc)
             return []
 
-    def get_all_memories(self, limit: int = 100) -> list[dict]:
+    def get_all_memories(self, limit: int = 100, user_id: Optional[str] = None) -> list[dict]:
         """Retrieve all memories, most recent first."""
         self._require_connection()
         try:
+            query: dict = {"user_id": user_id} if user_id else {}
             cursor = (
                 self._collection
-                .find()
+                .find(query)
                 .sort("created_at", DESCENDING)
                 .limit(limit)
             )
@@ -1782,6 +1807,167 @@ class MemoryDatabase:
         doc.setdefault("updated_at", now)
         result = col.insert_one(doc)
         return str(result.inserted_id)
+
+    # ── User Authentication & Session Credentials ───────────────────────────
+
+    @staticmethod
+    def _hash_password(password: str, salt: Optional[str] = None) -> tuple[str, str]:
+        """Hash password with PBKDF2-HMAC-SHA256 and a random per-user salt."""
+        use_salt = salt or secrets.token_hex(16)
+        digest = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            use_salt.encode("utf-8"),
+            120_000,
+        ).hex()
+        return use_salt, digest
+
+    @classmethod
+    def _verify_password(cls, password: str, salt: str, expected_hash: str) -> bool:
+        if not salt or not expected_hash:
+            return False
+        _, candidate = cls._hash_password(password, salt=salt)
+        return hmac.compare_digest(candidate, expected_hash)
+
+    @staticmethod
+    def _public_user_view(doc: dict) -> dict:
+        return {
+            "id": str(doc.get("_id", "")),
+            "username": str(doc.get("username") or ""),
+            "display_name": str(doc.get("display_name") or doc.get("username") or ""),
+            "user_id": str(doc.get("user_id") or "default_user"),
+            "created_at": str(doc.get("created_at") or ""),
+        }
+
+    def _create_session_token(self, user_doc: dict) -> str:
+        sessions_col = self._sessions_collection
+        if sessions_col is None and self._client is not None:
+            sessions_col = self._client[self._db_name]["sessions"]
+        token = secrets.token_urlsafe(32)
+        if sessions_col is not None:
+            now = datetime.now(timezone.utc).isoformat()
+            sessions_col.insert_one({
+                "token": token,
+                "user_id": str(user_doc.get("user_id") or "default_user"),
+                "username": str(user_doc.get("username") or ""),
+                "username_lower": str(user_doc.get("username_lower") or ""),
+                "display_name": str(user_doc.get("display_name") or user_doc.get("username") or ""),
+                "created_at": now,
+            })
+        return token
+
+    def register_user(self, username: str, password: str, display_name: str = "") -> dict:
+        """Create a new user account with salted PBKDF2 password hash and issue a session token."""
+        self._require_connection()
+        users_col = self._users_collection
+        if users_col is None and self._client is not None:
+            users_col = self._client[self._db_name]["users"]
+        if users_col is None:
+            raise RuntimeError("Users collection unavailable.")
+
+        clean_username = re.sub(r"\s+", "", (username or "").strip())
+        if len(clean_username) < 2:
+            raise ValueError("Username must be at least 2 characters.")
+        if len(clean_username) > 60:
+            raise ValueError("Username must be 60 characters or fewer.")
+        if not password or len(password) < 4:
+            raise ValueError("Password must be at least 4 characters.")
+
+        username_lower = clean_username.casefold()
+        existing = users_col.find_one({"username_lower": username_lower})
+        if existing:
+            raise ValueError("Username already exists. Please sign in instead.")
+
+        slug = re.sub(r"[^a-z0-9_]", "", username_lower)[:16] or "user"
+        user_id = f"u_{slug}_{secrets.token_hex(3)}"
+        salt, pw_hash = self._hash_password(password)
+        now = datetime.now(timezone.utc).isoformat()
+        clean_display = (display_name or "").strip()[:80] or clean_username
+
+        doc = {
+            "username": clean_username,
+            "username_lower": username_lower,
+            "display_name": clean_display,
+            "user_id": user_id,
+            "password_salt": salt,
+            "password_hash": pw_hash,
+            "created_at": now,
+            "updated_at": now,
+        }
+        res = users_col.insert_one(doc)
+        doc["_id"] = res.inserted_id
+        token = self._create_session_token(doc)
+        return {"user": self._public_user_view(doc), "token": token}
+
+    def authenticate_user(self, username: str, password: str) -> Optional[dict]:
+        """Verify username and password credentials and return user info + session token."""
+        self._require_connection()
+        users_col = self._users_collection
+        if users_col is None and self._client is not None:
+            users_col = self._client[self._db_name]["users"]
+        if users_col is None:
+            return None
+
+        clean_username = re.sub(r"\s+", "", (username or "").strip())
+        if not clean_username or not password:
+            return None
+
+        user_doc = users_col.find_one({"username_lower": clean_username.casefold()})
+        if not user_doc:
+            return None
+
+        if not self._verify_password(
+            password,
+            str(user_doc.get("password_salt") or ""),
+            str(user_doc.get("password_hash") or ""),
+        ):
+            return None
+
+        token = self._create_session_token(user_doc)
+        return {"user": self._public_user_view(user_doc), "token": token}
+
+    def get_user_by_token(self, token: str) -> Optional[dict]:
+        """Resolve an active bearer session token back to its public user profile."""
+        self._require_connection()
+        clean_token = (token or "").strip()
+        if not clean_token:
+            return None
+        sessions_col = self._sessions_collection
+        if sessions_col is None and self._client is not None:
+            sessions_col = self._client[self._db_name]["sessions"]
+        if sessions_col is None:
+            return None
+        sess = sessions_col.find_one({"token": clean_token})
+        if not sess:
+            return None
+        users_col = self._users_collection
+        if users_col is None and self._client is not None:
+            users_col = self._client[self._db_name]["users"]
+        if users_col is not None and sess.get("user_id"):
+            user_doc = users_col.find_one({"user_id": sess["user_id"]})
+            if user_doc:
+                return self._public_user_view(user_doc)
+        return {
+            "id": str(sess.get("_id", "")),
+            "username": str(sess.get("username") or ""),
+            "display_name": str(sess.get("display_name") or sess.get("username") or ""),
+            "user_id": str(sess.get("user_id") or "default_user"),
+            "created_at": str(sess.get("created_at") or ""),
+        }
+
+    def logout_token(self, token: str) -> bool:
+        """Invalidate a session token."""
+        self._require_connection()
+        clean_token = (token or "").strip()
+        if not clean_token:
+            return False
+        sessions_col = self._sessions_collection
+        if sessions_col is None and self._client is not None:
+            sessions_col = self._client[self._db_name]["sessions"]
+        if sessions_col is None:
+            return False
+        res = sessions_col.delete_one({"token": clean_token})
+        return res.deleted_count > 0
 
 
 # ---------------------------------------------------------------------------

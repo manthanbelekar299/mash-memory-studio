@@ -33,6 +33,13 @@ const state = {
   voiceCancelled: false,
   profileName: '',
   userId: 'default_user',
+  authToken: '',
+  authUser: null,
+  isAuthenticated: false,
+  authMode: 'login',
+  llmProvider: 'auto',
+  modelsInfo: null,
+  localPcOllama: { checked: false, available: false, models: [] },
   activeConversationId: null,
   conversations: [],
   pendingAttachments: []
@@ -41,7 +48,7 @@ const state = {
 // ==========================================================================
 // Initialization
 // ==========================================================================
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   // Restore sidebar state from localStorage
   const savedSidebar = localStorage.getItem('mash_sidebar_collapsed');
   if (savedSidebar === 'true') {
@@ -57,8 +64,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   document.documentElement.style.colorScheme = isLightTheme ? 'light' : 'dark';
 
-  // Restore deployment-ready workspace profile
+  // Restore deployment-ready workspace profile & credential session
   restoreUserProfile();
+  await initAuthSession();
 
   // Check reduced-motion preference
   if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -746,7 +754,7 @@ async function handleQuickTodoAdd(e) {
     const res = await fetch(`${API_BASE}/memory/process`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: text })
+      body: JSON.stringify({ content: text, user_id: state.userId || 'default_user' })
     });
     if (res.ok) {
       const data = await res.json();
@@ -865,13 +873,349 @@ async function selectConversation(convId, skipSwitchTab = false) {
   if (studio) studio.classList.add('is-empty');
 }
 
+async function initAuthSession() {
+  const token = localStorage.getItem('mash_auth_token') || '';
+  if (token) {
+    state.authToken = token;
+    try {
+      const res = await fetch(`${API_BASE}/auth/me`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.authenticated && data.user) {
+          applyAuthenticatedUser(data.user, token);
+          return;
+        }
+      }
+    } catch (err) {}
+    localStorage.removeItem('mash_auth_token');
+    state.authToken = '';
+  }
+
+  state.authUser = null;
+  state.isAuthenticated = false;
+  updateAuthUI();
+
+  if (sessionStorage.getItem('mash_guest_dismissed') !== '1') {
+    openAuthModal('login');
+  }
+}
+
+function applyAuthenticatedUser(user, token) {
+  state.authToken = token || state.authToken || '';
+  state.authUser = user;
+  state.isAuthenticated = true;
+  state.userId = user.user_id || user.username || 'default_user';
+  state.profileName = user.display_name || user.username || '';
+  if (state.authToken) localStorage.setItem('mash_auth_token', state.authToken);
+  localStorage.setItem('mash_user_id', state.userId);
+  if (state.profileName) localStorage.setItem('mash_profile_name', state.profileName);
+  applyUserProfileUI();
+  updateAuthUI();
+}
+
+function updateAuthUI() {
+  const topBtn = document.getElementById('topAuthBtn');
+  const topLabel = document.getElementById('topAuthLabel');
+  const acctStatus = document.getElementById('settingsAccountStatus');
+  const loginBtn = document.getElementById('settingsLoginBtn');
+  const logoutBtn = document.getElementById('settingsLogoutBtn');
+
+  if (state.isAuthenticated && state.authUser) {
+    const uname = state.authUser.username || state.profileName || 'Account';
+    if (topBtn) topBtn.classList.add('signed-in');
+    if (topLabel) topLabel.textContent = `@${uname}`;
+    if (acctStatus) acctStatus.textContent = `Signed in as @${uname}`;
+    if (loginBtn) loginBtn.textContent = 'Switch Account';
+    if (logoutBtn) logoutBtn.style.display = 'inline-flex';
+  } else {
+    if (topBtn) topBtn.classList.remove('signed-in');
+    if (topLabel) topLabel.textContent = 'Sign In';
+    if (acctStatus) acctStatus.textContent = 'Using Guest workspace';
+    if (loginBtn) loginBtn.textContent = 'Sign In / Create Account';
+    if (logoutBtn) logoutBtn.style.display = 'none';
+  }
+}
+
+function openAuthModal(mode = 'login') {
+  switchAuthMode(mode);
+  const errEl = document.getElementById('authError');
+  if (errEl) {
+    errEl.style.display = 'none';
+    errEl.textContent = '';
+  }
+  const modal = document.getElementById('authModal');
+  if (modal) modal.classList.add('open');
+  setTimeout(() => document.getElementById('authUsername')?.focus(), 40);
+}
+
+function switchAuthMode(mode = 'login') {
+  state.authMode = mode === 'register' ? 'register' : 'login';
+  const isReg = state.authMode === 'register';
+  document.getElementById('authTabLogin')?.classList.toggle('active', !isReg);
+  document.getElementById('authTabRegister')?.classList.toggle('active', isReg);
+  const titleEl = document.getElementById('authModalTitle');
+  const submitEl = document.getElementById('authSubmitBtn');
+  const dispWrap = document.getElementById('authDisplayNameWrap');
+  const pwInput = document.getElementById('authPassword');
+  const errEl = document.getElementById('authError');
+  if (titleEl) titleEl.textContent = isReg ? 'Create MASH Account' : 'Sign In to MASH';
+  if (submitEl) submitEl.textContent = isReg ? 'Create Account' : 'Sign In';
+  if (dispWrap) dispWrap.style.display = isReg ? 'block' : 'none';
+  if (pwInput) pwInput.setAttribute('autocomplete', isReg ? 'new-password' : 'current-password');
+  if (errEl) {
+    errEl.style.display = 'none';
+    errEl.textContent = '';
+  }
+}
+
+async function handleAuthSubmit(e) {
+  if (e) e.preventDefault();
+  const username = (document.getElementById('authUsername')?.value || '').trim();
+  const password = document.getElementById('authPassword')?.value || '';
+  const displayName = (document.getElementById('authDisplayName')?.value || '').trim();
+  const errEl = document.getElementById('authError');
+  const submitEl = document.getElementById('authSubmitBtn');
+
+  if (!username || !password) return;
+  if (errEl) {
+    errEl.style.display = 'none';
+    errEl.textContent = '';
+  }
+  if (submitEl) {
+    submitEl.disabled = true;
+    submitEl.textContent = state.authMode === 'register' ? 'Creating...' : 'Signing In...';
+  }
+
+  try {
+    const endpoint = state.authMode === 'register' ? '/auth/register' : '/auth/login';
+    const payload = state.authMode === 'register'
+      ? { username, password, display_name: displayName }
+      : { username, password };
+    const res = await fetch(`${API_BASE}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.token || !data.user) {
+      throw new Error(data.detail || 'Authentication failed.');
+    }
+
+    sessionStorage.setItem('mash_guest_dismissed', '1');
+    localStorage.removeItem('mash_active_conversation_id');
+    state.activeConversationId = null;
+    applyAuthenticatedUser(data.user, data.token);
+    document.getElementById('authPassword').value = '';
+    closeModal('authModal');
+    reloadWorkspaceForCurrentUser();
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message || 'Unable to sign in.';
+      errEl.style.display = 'block';
+    }
+  } finally {
+    if (submitEl) {
+      submitEl.disabled = false;
+      submitEl.textContent = state.authMode === 'register' ? 'Create Account' : 'Sign In';
+    }
+  }
+}
+
+function continueAsGuest() {
+  sessionStorage.setItem('mash_guest_dismissed', '1');
+  closeModal('authModal');
+}
+
+async function logoutUser() {
+  const tok = state.authToken || localStorage.getItem('mash_auth_token') || '';
+  if (tok) {
+    try {
+      await fetch(`${API_BASE}/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}` }
+      });
+    } catch (err) {}
+  }
+  localStorage.removeItem('mash_auth_token');
+  localStorage.removeItem('mash_profile_name');
+  localStorage.removeItem('mash_active_conversation_id');
+  localStorage.setItem('mash_user_id', 'default_user');
+  state.authToken = '';
+  state.authUser = null;
+  state.isAuthenticated = false;
+  state.profileName = '';
+  state.userId = 'default_user';
+  state.activeConversationId = null;
+  applyUserProfileUI();
+  updateAuthUI();
+  closeModal('settingsModal');
+  reloadWorkspaceForCurrentUser();
+}
+
+function reloadWorkspaceForCurrentUser() {
+  const thread = document.getElementById('chatThread');
+  const studio = document.getElementById('chatStudioContainer');
+  if (thread) thread.innerHTML = '';
+  if (studio) studio.classList.add('is-empty');
+  loadMemories();
+  loadConversations();
+  loadGraph();
+  loadAssistantBriefing();
+  loadTelemetry();
+}
+
+async function probeLocalPcOllama() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200);
+  try {
+    const res = await fetch('http://127.0.0.1:11434/api/tags', { signal: controller.signal });
+    if (res.ok) {
+      const data = await res.json();
+      const models = Array.isArray(data.models)
+        ? data.models.map(m => m.name || m.model).filter(Boolean)
+        : [];
+      state.localPcOllama = { checked: true, available: true, models };
+      return state.localPcOllama;
+    }
+  } catch (err) {}
+  finally {
+    clearTimeout(timer);
+  }
+  state.localPcOllama = { checked: true, available: false, models: [] };
+  return state.localPcOllama;
+}
+
+function populateSettingsProviderControls(data) {
+  const provSelect = document.getElementById('settingLlmProvider');
+  if (!provSelect) return;
+
+  const backendOllama = Boolean(data.ollama_available);
+  const pcOllama = Boolean(state.localPcOllama?.available);
+  const hasOllamaAnywhere = backendOllama || pcOllama;
+  const geminiAvail = Boolean(data.gemini_available);
+  const groqAvail = Boolean(data.groq_available);
+  const configured = data.configured_provider || 'auto';
+
+  const options = [
+    { value: 'auto', label: 'Auto (Ollama on PC → Gemini Cloud)', disabled: false },
+    {
+      value: 'ollama',
+      label: backendOllama
+        ? 'Local Ollama (Detected on this PC)'
+        : (pcOllama ? 'Local Ollama (On PC — run locally to connect)' : 'Local Ollama (Not detected on PC)'),
+      disabled: !backendOllama && configured !== 'ollama'
+    },
+    {
+      value: 'gemini',
+      label: geminiAvail ? 'Google Gemini (Cloud)' : 'Google Gemini (API Key Missing)',
+      disabled: !geminiAvail && configured !== 'gemini'
+    }
+  ];
+  if (groqAvail || configured === 'groq') {
+    options.push({ value: 'groq', label: 'Groq (Cloud)', disabled: !groqAvail && configured !== 'groq' });
+  }
+
+  provSelect.innerHTML = options.map(opt => (
+    `<option value="${escapeHtml(opt.value)}"${opt.disabled ? ' disabled' : ''}>${escapeHtml(opt.label)}</option>`
+  )).join('');
+
+  const activeChoice = options.some(o => o.value === configured) ? configured : (data.active_provider || 'auto');
+  provSelect.value = activeChoice;
+  state.llmProvider = activeChoice;
+
+  onSettingsProviderChange(hasOllamaAnywhere);
+}
+
+function onSettingsProviderChange(hasOllamaHint = null) {
+  const provSelect = document.getElementById('settingLlmProvider');
+  const modelSelect = document.getElementById('settingOllamaModel');
+  const statusBadge = document.getElementById('settingsOllamaStatus');
+  const hintEl = document.getElementById('settingsProviderHint');
+  const endpointBadge = document.getElementById('settingsEndpointBadge');
+  if (!provSelect || !modelSelect) return;
+
+  const data = state.modelsInfo || {};
+  const selectedProv = provSelect.value || 'auto';
+  const backendOllama = Boolean(data.ollama_available);
+  const pcOllama = Boolean(state.localPcOllama?.available);
+  const geminiModels = Array.isArray(data.gemini_models) && data.gemini_models.length
+    ? data.gemini_models
+    : ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
+  const ollamaModels = Array.isArray(data.ollama_models) && data.ollama_models.length
+    ? data.ollama_models
+    : (Array.isArray(state.localPcOllama?.models) && state.localPcOllama.models.length
+      ? state.localPcOllama.models
+      : ['llama3.2:latest']);
+  const groqModels = Array.isArray(data.groq_models) && data.groq_models.length
+    ? data.groq_models
+    : ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
+
+  let list = [];
+  if (selectedProv === 'gemini') {
+    list = geminiModels;
+    if (statusBadge) statusBadge.textContent = data.gemini_available ? 'Ready' : 'No Key';
+    if (endpointBadge) endpointBadge.textContent = 'Cloud API (Gemini)';
+  } else if (selectedProv === 'groq') {
+    list = groqModels;
+    if (statusBadge) statusBadge.textContent = data.groq_available ? 'Ready' : 'No Key';
+    if (endpointBadge) endpointBadge.textContent = 'Cloud API (Groq)';
+  } else if (selectedProv === 'ollama') {
+    list = ollamaModels;
+    if (statusBadge) statusBadge.textContent = backendOllama ? 'Connected' : 'Offline';
+    if (endpointBadge) endpointBadge.textContent = data.endpoint || 'http://127.0.0.1:11434';
+  } else {
+    // Auto: show Ollama models first if connected locally, else Gemini models
+    list = backendOllama ? [...ollamaModels, ...geminiModels] : (data.gemini_available ? geminiModels : ollamaModels);
+    if (statusBadge) statusBadge.textContent = data.connected ? 'Connected' : 'Offline';
+    if (endpointBadge) endpointBadge.textContent = data.endpoint || (backendOllama ? 'http://127.0.0.1:11434' : 'Cloud API');
+  }
+
+  const activeRaw = String(data.active_model || state.systemStatus.model || '');
+  const activeClean = activeRaw.includes(':') && ['gemini', 'groq', 'openai'].includes(activeRaw.split(':')[0].toLowerCase())
+    ? activeRaw.split(':').slice(1).join(':')
+    : activeRaw;
+  if (activeClean && list.includes(activeClean)) {
+    // Keep active highlighted first
+  } else if (activeClean && (selectedProv === data.active_provider || selectedProv === 'auto')) {
+    list = [activeClean, ...list.filter(m => m !== activeClean)];
+  }
+  if (list.length === 0) list = ['llama3.2:latest'];
+
+  modelSelect.innerHTML = list.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
+  if (activeClean && list.includes(activeClean)) {
+    modelSelect.value = activeClean;
+  }
+
+  if (hintEl) {
+    if (!backendOllama && pcOllama) {
+      hintEl.textContent = 'Ollama detected on your PC! Open http://127.0.0.1:8000 locally (or set OLLAMA_HOST tunnel) to switch this workspace directly to Local Ollama.';
+      hintEl.style.display = 'block';
+    } else if (backendOllama && data.gemini_available) {
+      hintEl.textContent = 'Both Local Ollama (this PC) and Google Gemini (Cloud) are ready — switch anytime.';
+      hintEl.style.display = 'block';
+    } else if (!backendOllama && !pcOllama) {
+      hintEl.textContent = 'Local Ollama was not detected on this PC. Using Google Gemini (Cloud).';
+      hintEl.style.display = 'block';
+    } else {
+      hintEl.style.display = 'none';
+    }
+  }
+}
+
 async function openSettingsModal() {
   const nameInput = document.getElementById('settingProfileName');
   const idInput = document.getElementById('settingUserId');
   const modelSelect = document.getElementById('settingOllamaModel');
   const statusBadge = document.getElementById('settingsOllamaStatus');
   if (nameInput) nameInput.value = resolveUserDisplayName() === 'Guest' ? '' : resolveUserDisplayName();
-  if (idInput) idInput.value = state.userId || 'default_user';
+  if (idInput) {
+    idInput.value = state.userId || 'default_user';
+    idInput.readOnly = Boolean(state.isAuthenticated);
+    idInput.title = state.isAuthenticated ? 'Managed by your signed-in account' : 'Custom Guest isolation ID';
+  }
+  updateAuthUI();
 
   const modal = document.getElementById('settingsModal');
   if (modal) modal.classList.add('open');
@@ -882,18 +1226,17 @@ async function openSettingsModal() {
     modelSelect.value = current;
     if (statusBadge) statusBadge.textContent = state.systemStatus.ollama ? 'Connected' : 'Checking...';
     try {
-      const res = await fetch(`${API_BASE}/models`);
-      if (res.ok) {
-        const data = await res.json();
-        const active = data.active_model || current;
-        const list = Array.isArray(data.available_models) ? [...data.available_models] : [];
-        if (active && !list.includes(active)) list.unshift(active);
-        if (list.length === 0) list.push(active || 'llama3.2:latest');
-        modelSelect.innerHTML = list.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
-        modelSelect.value = active;
-        state.systemStatus.model = active;
+      const [modelsRes] = await Promise.all([
+        fetch(`${API_BASE}/models`),
+        probeLocalPcOllama()
+      ]);
+      if (modelsRes.ok) {
+        const data = await modelsRes.json();
+        state.modelsInfo = data;
+        state.systemStatus.model = data.active_model || current;
         state.systemStatus.ollama = !!data.connected;
-        if (statusBadge) statusBadge.textContent = data.connected ? 'Connected' : 'Offline';
+        populateSettingsProviderControls(data);
+        return;
       }
     } catch (err) {
       if (statusBadge) statusBadge.textContent = 'Offline';
@@ -943,21 +1286,27 @@ function applyUserProfileUI() {
 async function saveUserProfile() {
   const nameInput = document.getElementById('settingProfileName');
   const idInput = document.getElementById('settingUserId');
+  const provSelect = document.getElementById('settingLlmProvider');
   const modelSelect = document.getElementById('settingOllamaModel');
   const newName = (nameInput?.value || '').trim();
   const prevUserId = state.userId || 'default_user';
-  const newUserId = (idInput?.value || '').trim() || 'default_user';
+  const newUserId = state.isAuthenticated
+    ? prevUserId
+    : ((idInput?.value || '').trim() || 'default_user');
+  const selectedProvider = (provSelect?.value || state.llmProvider || 'auto').trim();
   const selectedModel = (modelSelect?.value || '').trim();
 
-  if (selectedModel && selectedModel !== state.systemStatus.model) {
+  if (selectedProvider !== state.llmProvider || (selectedModel && selectedModel !== state.systemStatus.model)) {
     try {
       const res = await fetch(`${API_BASE}/models/select`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: selectedModel })
+        body: JSON.stringify({ provider: selectedProvider, model: selectedModel || undefined })
       });
       if (res.ok) {
         const data = await res.json();
+        state.modelsInfo = data;
+        state.llmProvider = data.configured_provider || selectedProvider;
         state.systemStatus.model = data.active_model || selectedModel;
         state.systemStatus.ollama = !!data.connected;
       }
@@ -977,6 +1326,9 @@ async function saveUserProfile() {
     state.activeConversationId = null;
     clearChat();
     loadConversations();
+    loadMemories();
+    loadGraph();
+    loadTelemetry();
   } else {
     loadAssistantBriefing();
   }
@@ -2200,7 +2552,8 @@ function resizeCanvas() {
 
 async function loadGraph() {
   try {
-    const res = await fetch(`${API_BASE}/memory/graph?limit=100`);
+    const uid = encodeURIComponent(state.userId || 'default_user');
+    const res = await fetch(`${API_BASE}/memory/graph?limit=100&user_id=${uid}`);
     if (res.ok) {
       const data = await res.json();
       buildBubbleNetwork(data.nodes || [], data.edges || []);
@@ -3085,9 +3438,10 @@ async function loadMemories() {
   if (grid) grid.innerHTML = '<div class="loading-state">Loading memories...</div>';
 
   try {
+    const uid = encodeURIComponent(state.userId || 'default_user');
     const [resMain, resTemp] = await Promise.all([
-      fetch(`${API_BASE}/memories?limit=150`),
-      fetch(`${API_BASE}/memories?type=temporary&limit=50`).catch(() => null)
+      fetch(`${API_BASE}/memories?limit=150&user_id=${uid}`),
+      fetch(`${API_BASE}/memories?type=temporary&limit=50&user_id=${uid}`).catch(() => null)
     ]);
     if (resMain.ok) {
       const data = await resMain.json();
@@ -3314,6 +3668,7 @@ async function handleAddMemory(e) {
     importance_score: imp,
     persistence_score: pers,
     usefulness_score: use,
+    user_id: state.userId || 'default_user',
     reason: 'Manual entry',
     is_temporary: type.toUpperCase() === 'TEMPORARY'
   };
@@ -3446,8 +3801,9 @@ async function loadTelemetry() {
   const memUses = state.allMemories.map(m => Number(m.confidence)).filter(n => !Number.isNaN(n));
 
   try {
+    const uid = encodeURIComponent(state.userId || 'default_user');
     const [analyticsRes, logsRes] = await Promise.all([
-      fetch(`${API_BASE}/analytics`),
+      fetch(`${API_BASE}/analytics?user_id=${uid}`),
       fetch(`${API_BASE}/processing/logs?limit=50`)
     ]);
 

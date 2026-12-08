@@ -7,9 +7,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css?v=22">
-  <link rel="stylesheet" href="style.css?v=22">
-  <link rel="stylesheet" href="/static/style.css?v=22">
+  <link rel="stylesheet" href="/style.css?v=24">
+  <link rel="stylesheet" href="style.css?v=24">
+  <link rel="stylesheet" href="/static/style.css?v=24">
 </head>
 <body>
   <div class="app-layout" id="appLayout">
@@ -153,6 +153,10 @@
           </div>
 
           <div class="top-bar-actions">
+            <button type="button" class="top-auth-btn" id="topAuthBtn" onclick="openAuthModal()" title="Sign in or switch account">
+              <span class="top-auth-dot" id="topAuthDot"></span>
+              <span id="topAuthLabel">Sign In</span>
+            </button>
             <button class="top-icon-btn" id="btnFullscreen" title="Fullscreen" onclick="toggleFullscreen()">
               <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path>
@@ -551,6 +555,39 @@
     </div>
   </div>
 
+  <!-- AUTH LOGIN / REGISTER MODAL -->
+  <div class="modal-backdrop" id="authModal">
+    <div class="modal-box auth-modal-box">
+      <div class="modal-top">
+        <h3 id="authModalTitle">Sign In to MASH</h3>
+        <button class="close-x" onclick="continueAsGuest()" title="Continue as Guest">&times;</button>
+      </div>
+      <div class="auth-mode-tabs" role="tablist">
+        <button type="button" class="auth-tab-btn active" id="authTabLogin" onclick="switchAuthMode('login')">Sign In</button>
+        <button type="button" class="auth-tab-btn" id="authTabRegister" onclick="switchAuthMode('register')">Create Account</button>
+      </div>
+      <form id="authForm" onsubmit="handleAuthSubmit(event)">
+        <div class="field">
+          <label for="authUsername">Username</label>
+          <input type="text" id="authUsername" autocomplete="username" placeholder="e.g. manthan" required>
+        </div>
+        <div class="field" id="authDisplayNameWrap" style="display: none;">
+          <label for="authDisplayName">Display Name (optional)</label>
+          <input type="text" id="authDisplayName" placeholder="e.g. Manthan">
+        </div>
+        <div class="field">
+          <label for="authPassword">Password</label>
+          <input type="password" id="authPassword" autocomplete="current-password" placeholder="Enter your password" required>
+        </div>
+        <div class="auth-error-msg" id="authError" style="display: none;"></div>
+        <div class="modal-actions auth-modal-actions">
+          <button type="button" class="secondary-btn" onclick="continueAsGuest()">Continue as Guest</button>
+          <button type="submit" class="primary-btn" id="authSubmitBtn">Sign In</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- SETTINGS MODAL -->
   <div class="modal-backdrop" id="settingsModal">
     <div class="modal-box">
@@ -560,7 +597,14 @@
       </div>
       <div class="settings-content">
         <div class="settings-group">
-          <h4>Workspace Profile</h4>
+          <h4>Account &amp; Workspace Profile</h4>
+          <div class="settings-account-bar" id="settingsAccountBar">
+            <span class="settings-account-status" id="settingsAccountStatus">Using Guest workspace</span>
+            <div class="settings-account-btns">
+              <button type="button" class="secondary-btn compact-btn" id="settingsLoginBtn" onclick="closeModal('settingsModal'); openAuthModal('login');">Sign In / Switch</button>
+              <button type="button" class="danger-ghost-btn compact-btn" id="settingsLogoutBtn" onclick="logoutUser()" style="display: none;">Sign Out</button>
+            </div>
+          </div>
           <p class="settings-desc">Customize your display name and memory isolation User ID.</p>
           <div class="field-row">
             <div class="field" style="flex:1;">
@@ -575,17 +619,22 @@
         </div>
         <div class="settings-group">
           <h4>LLM Configuration</h4>
-          <p class="settings-desc">Select the local Ollama model used for chat and memory analysis.</p>
+          <p class="settings-desc">Switch between Google Gemini (Cloud) and Local Ollama when available on your PC.</p>
           <div class="field">
-            <label>Active Model</label>
+            <label for="settingLlmProvider">AI Provider</label>
+            <select id="settingLlmProvider" onchange="onSettingsProviderChange()"></select>
+          </div>
+          <div class="settings-provider-hint" id="settingsProviderHint" style="display: none;"></div>
+          <div class="field">
+            <label for="settingOllamaModel">Active Model</label>
             <div class="settings-model-select-row">
               <select id="settingOllamaModel"></select>
               <span class="settings-badge" id="settingsOllamaStatus">Checking...</span>
             </div>
           </div>
           <div class="settings-row">
-            <span>Ollama Endpoint</span>
-            <span class="settings-badge">http://127.0.0.1:11434</span>
+            <span>Active Endpoint</span>
+            <span class="settings-badge" id="settingsEndpointBadge">Checking...</span>
           </div>
         </div>
         <div class="settings-group">
@@ -609,6 +658,6 @@
   </div>
 
   <!-- SCRIPTS -->
-  <script src="app.js?v=23"></script>
+  <script src="app.js?v=24"></script>
 </body>
 </html>

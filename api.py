@@ -33,8 +33,10 @@ from ai.ollama_client import (
     generate_conversation_title,
     generate_memory_description,
     get_active_model,
+    get_active_provider,
     get_local_time_context,
     set_active_model,
+    set_active_provider,
     suggest_followup_actions,
 )
 from database.mongodb import MemoryDatabase, check_mongodb_connection, is_local_fallback_enabled
@@ -70,6 +72,18 @@ async def _no_cache_static_assets(request: Request, call_next):
 class MemoryInput(BaseModel):
     content: str = Field(min_length=1, max_length=12000)
     recent_context: Optional[str] = Field(default=None, max_length=12000)
+    user_id: Optional[str] = Field(default="default_user", max_length=100)
+
+
+class AuthRegister(BaseModel):
+    username: str = Field(min_length=2, max_length=60)
+    password: str = Field(min_length=4, max_length=128)
+    display_name: Optional[str] = Field(default="", max_length=80)
+
+
+class AuthLogin(BaseModel):
+    username: str = Field(min_length=1, max_length=60)
+    password: str = Field(min_length=1, max_length=128)
 
 
 class MemoryCreate(BaseModel):
@@ -101,7 +115,8 @@ class ConversationUpdate(BaseModel):
 
 
 class ModelSelect(BaseModel):
-    model: str = Field(min_length=1, max_length=120)
+    model: Optional[str] = Field(default=None, max_length=120)
+    provider: Optional[str] = Field(default=None, max_length=40)
 
 
 class DocumentCreate(BaseModel):
@@ -188,15 +203,90 @@ def health() -> dict[str, Any]:
     }
 
 
+def _extract_bearer_token(request: Request, token_param: Optional[str] = None) -> str:
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return (token_param or "").strip()
+
+
+@app.post("/auth/register", status_code=201)
+def register_user_endpoint(payload: AuthRegister) -> dict[str, Any]:
+    database = _db()
+    try:
+        created = database.register_user(
+            username=payload.username,
+            password=payload.password,
+            display_name=payload.display_name or "",
+        )
+        return {"success": True, **created}
+    except ValueError as exc:
+        msg = str(exc)
+        code = 409 if "already exists" in msg.lower() else 422
+        raise HTTPException(status_code=code, detail=msg) from exc
+    finally:
+        database.close()
+
+
+@app.post("/auth/login")
+def login_user_endpoint(payload: AuthLogin) -> dict[str, Any]:
+    database = _db()
+    try:
+        auth_res = database.authenticate_user(payload.username, payload.password)
+        if not auth_res:
+            raise HTTPException(status_code=401, detail="Invalid username or password.")
+        return {"success": True, **auth_res}
+    finally:
+        database.close()
+
+
+@app.get("/auth/me")
+def current_user_endpoint(request: Request, token: Optional[str] = None) -> dict[str, Any]:
+    raw_token = _extract_bearer_token(request, token)
+    if not raw_token:
+        return {"authenticated": False, "user": None}
+    database = _db()
+    try:
+        user = database.get_user_by_token(raw_token)
+        if not user:
+            return {"authenticated": False, "user": None}
+        return {"authenticated": True, "user": user}
+    finally:
+        database.close()
+
+
+@app.post("/auth/logout")
+def logout_user_endpoint(request: Request, token: Optional[str] = None) -> dict[str, Any]:
+    raw_token = _extract_bearer_token(request, token)
+    if not raw_token:
+        return {"success": True, "revoked": False}
+    database = _db()
+    try:
+        revoked = database.logout_token(raw_token)
+        return {"success": True, "revoked": revoked}
+    finally:
+        database.close()
+
+
 @app.get("/models")
 def list_models() -> dict[str, Any]:
-    """List installed Ollama models and report the currently active model."""
+    """List installed Ollama and configured cloud models plus active provider state."""
     info = check_ollama_connection()
     return {
         "active_model": info.get("model_used") or get_active_model(),
+        "active_provider": info.get("provider") or get_active_provider(),
+        "configured_provider": info.get("configured_provider") or get_active_provider(),
         "available_models": info.get("available_models", []),
         "connected": bool(info.get("connected", False)),
         "model_found": bool(info.get("model_found", False)),
+        "ollama_available": bool(info.get("ollama_available", False)),
+        "ollama_models": info.get("ollama_models", []),
+        "gemini_available": bool(info.get("gemini_available", False)),
+        "gemini_models": info.get("gemini_models", []),
+        "groq_available": bool(info.get("groq_available", False)),
+        "groq_models": info.get("groq_models", []),
+        "openai_available": bool(info.get("openai_available", False)),
+        "endpoint": info.get("endpoint", ""),
         "error": info.get("error", ""),
     }
 
@@ -204,25 +294,45 @@ def list_models() -> dict[str, Any]:
 @app.post("/models/select")
 @app.put("/settings/model")
 def select_model_endpoint(payload: ModelSelect) -> dict[str, Any]:
-    """Switch the active Ollama model used for chat and memory analysis."""
+    """Switch the active LLM provider (Gemini <-> Ollama <-> Auto) and/or active model."""
+    if not (payload.provider and payload.provider.strip()) and not (payload.model and payload.model.strip()):
+        raise HTTPException(status_code=422, detail="Provide 'provider' or 'model'.")
     try:
-        updated = set_active_model(payload.model)
+        if payload.provider and payload.provider.strip():
+            res = set_active_provider(payload.provider, payload.model)
+            updated = res["model"]
+        else:
+            updated = set_active_model(payload.model or "")
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     info = check_ollama_connection()
     return {
         "success": True,
-        "active_model": updated,
+        "active_model": info.get("model_used") or updated,
+        "active_provider": info.get("provider") or get_active_provider(),
+        "configured_provider": info.get("configured_provider") or get_active_provider(),
         "available_models": info.get("available_models", []),
         "connected": bool(info.get("connected", False)),
         "model_found": bool(info.get("model_found", False)),
+        "ollama_available": bool(info.get("ollama_available", False)),
+        "ollama_models": info.get("ollama_models", []),
+        "gemini_available": bool(info.get("gemini_available", False)),
+        "gemini_models": info.get("gemini_models", []),
+        "groq_available": bool(info.get("groq_available", False)),
+        "groq_models": info.get("groq_models", []),
+        "openai_available": bool(info.get("openai_available", False)),
+        "endpoint": info.get("endpoint", ""),
         "error": info.get("error", ""),
     }
 
 
 @app.post("/memory/process")
 def memory_process(payload: MemoryInput) -> dict[str, Any]:
-    result = process_input(payload.content, payload.recent_context)
+    result = process_input(
+        payload.content,
+        payload.recent_context,
+        user_id=payload.user_id or "default_user",
+    )
     if not result.get("analysis_success"):
         raise HTTPException(status_code=502, detail=result.get("reason", "Memory processing failed."))
 
@@ -232,6 +342,7 @@ def memory_process(payload: MemoryInput) -> dict[str, Any]:
         try:
             database.record_processing_log({
                 "input": payload.content,
+                "user_id": payload.user_id or "default_user",
                 "memory_type": result.get("memory_type", "N/A"),
                 "memory_scope": result.get("memory_scope", "N/A"),
                 "importance_score": result.get("importance_score"),
@@ -423,7 +534,11 @@ def _run_chat_pipeline(
             "reason": "Direct conversational query or attachment analysis.",
         }
     else:
-        processing = process_input(prompt_text, recent_context)
+        processing = process_input(
+            prompt_text,
+            recent_context,
+            user_id=user_id or "default_user",
+        )
 
     database = _db()
     conv_id = conversation_id
@@ -678,6 +793,7 @@ def memories(
     type: Optional[str] = None,
     status: Optional[str] = None,
     search: Optional[str] = None,
+    user_id: Optional[str] = None,
     limit: int = Query(default=100, ge=1, le=250),
 ) -> dict[str, Any]:
     database = _db()
@@ -685,14 +801,16 @@ def memories(
         if type and type.lower() not in {"long_term", "semantic", "episodic", "procedural", "temporary", "other"}:
             raise HTTPException(status_code=422, detail="Unsupported memory type.")
 
+        clean_uid = user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
+
         if search:
-            records = database.get_relevant_memories(search, limit=limit)
+            records = database.get_relevant_memories(search, limit=limit, user_id=clean_uid)
         elif type and type.lower() == "temporary":
-            records = database.get_temporary_memories(limit=limit)
+            records = database.get_temporary_memories(limit=limit, user_id=clean_uid)
         elif type and type.lower() not in {"long_term", "temporary"}:
-            records = database.get_memories_by_type(type, limit)
+            records = database.get_memories_by_type(type, limit, user_id=clean_uid)
         else:
-            records = database.get_all_memories(limit)
+            records = database.get_all_memories(limit, user_id=clean_uid)
 
         if status and status.lower() != "all":
             records = [r for r in records if (r.get("retention_status") or "").lower() == status.lower()]
@@ -842,19 +960,27 @@ def bulk_delete_memories_endpoint(payload: MemoryBulkDelete) -> dict[str, Any]:
 
 
 @app.get("/memory/graph")
-def memory_graph(limit: int = Query(default=250, ge=1, le=500)) -> dict[str, Any]:
+def memory_graph(
+    limit: int = Query(default=250, ge=1, le=500),
+    user_id: Optional[str] = None,
+) -> dict[str, Any]:
     database = _db()
     try:
-        return database.get_graph(limit)
+        clean_uid = user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
+        return database.get_graph(limit, user_id=clean_uid)
     finally:
         database.close()
 
 
 @app.get("/memory/{kind}")
-def memory_kind(kind: str, limit: int = Query(default=100, ge=1, le=250)) -> dict[str, Any]:
+def memory_kind(
+    kind: str,
+    limit: int = Query(default=100, ge=1, le=250),
+    user_id: Optional[str] = None,
+) -> dict[str, Any]:
     if kind.lower() not in {"episodic", "semantic", "temporary", "procedural"}:
         raise HTTPException(status_code=404, detail="Unknown memory category.")
-    return memories(type=kind, limit=limit)
+    return memories(type=kind, user_id=user_id, limit=limit)
 
 
 @app.get("/conversations")
@@ -1034,10 +1160,11 @@ def create_document(payload: DocumentCreate) -> dict[str, Any]:
 
 
 @app.get("/analytics")
-def analytics() -> dict[str, Any]:
+def analytics(user_id: Optional[str] = None) -> dict[str, Any]:
     database = _db()
     try:
-        return database.get_memory_statistics()
+        clean_uid = user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
+        return database.get_memory_statistics(user_id=clean_uid)
     finally:
         database.close()
 

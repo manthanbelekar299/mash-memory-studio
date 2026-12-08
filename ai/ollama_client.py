@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "llama3.2:latest")
 OLLAMA_BASE_URL: str = os.getenv("OLLAMA_HOST", os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"))
+VALID_LLM_PROVIDERS = {"auto", "ollama", "gemini", "groq", "openai"}
 
 VALID_MEMORY_TYPES = {"SEMANTIC", "EPISODIC", "PROCEDURAL", "TEMPORARY", "OTHER"}
 VALID_MEMORY_SCOPES = {"TEMPORARY", "POTENTIAL_LONG_TERM"}
@@ -1237,10 +1238,42 @@ def classify_memory(
     }
 
 
-def check_ollama_connection() -> dict[str, Any]:
-    """
-    Check whether Ollama is reachable and whether the configured model exists.
-    """
+def get_active_provider() -> str:
+    """Return configured LLM provider mode ('auto', 'ollama', 'gemini', 'groq', or 'openai')."""
+    raw = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+    return raw if raw in VALID_LLM_PROVIDERS else "auto"
+
+
+def _persist_env_updates(updates: dict[str, str]) -> None:
+    """Persist runtime environment overrides into local .env when writable."""
+    if not updates:
+        return
+    env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
+    try:
+        remaining = dict(updates)
+        lines: list[str] = []
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8") as fh:
+                for line in fh.readlines():
+                    matched_key = None
+                    for key in list(remaining.keys()):
+                        if re.match(rf"^\s*{re.escape(key)}\s*=", line):
+                            matched_key = key
+                            break
+                    if matched_key:
+                        lines.append(f"{matched_key}={remaining.pop(matched_key)}\n")
+                    else:
+                        lines.append(line)
+        for key, val in remaining.items():
+            lines.append(f"{key}={val}\n")
+        with open(env_path, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+    except Exception as exc:
+        logger.debug("Could not persist env updates to .env: %s", exc)
+
+
+def probe_local_ollama() -> dict[str, Any]:
+    """Check whether a local/configured Ollama daemon is currently reachable."""
     try:
         models_response = _get_client().list()
         if isinstance(models_response, dict):
@@ -1256,69 +1289,228 @@ def check_ollama_connection() -> dict[str, Any]:
                 name = getattr(model, "model", None) or getattr(model, "name", None)
             if name:
                 available.append(str(name))
-
-        model_found = OLLAMA_MODEL in available
-        return {
-            "connected": True,
-            "model_found": model_found,
-            "model_used": OLLAMA_MODEL,
-            "available_models": available,
-            "error": "" if model_found else f"Model '{OLLAMA_MODEL}' not in {available}",
-        }
+        return {"available": True, "models": available, "error": ""}
     except Exception as exc:
+        return {"available": False, "models": [], "error": str(exc)}
+
+
+def get_provider_capabilities() -> dict[str, Any]:
+    """Return available local/cloud LLM providers and curated model options."""
+    gemini_key = bool((os.getenv("GEMINI_API_KEY") or "").strip())
+    groq_key = bool((os.getenv("GROQ_API_KEY") or "").strip())
+    openai_key = bool((os.getenv("OPENAI_API_KEY") or "").strip())
+
+    gemini_cur = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+    gemini_models = []
+    for m in (gemini_cur, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"):
+        if m and m not in gemini_models:
+            gemini_models.append(m)
+
+    groq_cur = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
+    groq_models = []
+    for m in (groq_cur, "llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+        if m and m not in groq_models:
+            groq_models.append(m)
+
+    openai_cur = (os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip()
+    openai_models = []
+    for m in (openai_cur, "gpt-4o-mini", "gpt-4o"):
+        if m and m not in openai_models:
+            openai_models.append(m)
+
+    return {
+        "gemini_available": gemini_key,
+        "gemini_models": gemini_models,
+        "groq_available": groq_key,
+        "groq_models": groq_models,
+        "openai_available": openai_key,
+        "openai_models": openai_models,
+    }
+
+
+def check_ollama_connection() -> dict[str, Any]:
+    """
+    Check active LLM provider status (Ollama local daemon and/or configured cloud LLMs).
+    """
+    configured = get_active_provider()
+    caps = get_provider_capabilities()
+    ollama_probe = probe_local_ollama()
+    ollama_available = bool(ollama_probe["available"])
+    ollama_models = list(ollama_probe["models"])
+
+    base_meta = {
+        "configured_provider": configured,
+        "ollama_available": ollama_available,
+        "ollama_models": ollama_models,
+        "gemini_available": caps["gemini_available"],
+        "gemini_models": caps["gemini_models"],
+        "groq_available": caps["groq_available"],
+        "groq_models": caps["groq_models"],
+        "openai_available": caps["openai_available"],
+        "openai_models": caps["openai_models"],
+    }
+
+    if configured in {"gemini", "groq", "openai"}:
         cloud = _get_cloud_llm_config()
-        if cloud:
+        if cloud and cloud.get("provider") == configured:
+            model_list = caps.get(f"{configured}_models") or [cloud["model"]]
             return {
                 "connected": True,
                 "model_found": True,
                 "model_used": f"{cloud['provider']}:{cloud['model']}",
-                "available_models": [f"{cloud['provider']}:{cloud['model']}"],
+                "available_models": model_list,
                 "provider": cloud["provider"],
+                "endpoint": "Cloud API",
                 "error": "",
+                **base_meta,
             }
         return {
             "connected": False,
             "model_found": False,
-            "model_used": OLLAMA_MODEL,
-            "available_models": [],
-            "error": str(exc),
+            "model_used": f"{configured}:unconfigured",
+            "available_models": caps.get(f"{configured}_models") or [],
+            "provider": configured,
+            "endpoint": "Cloud API",
+            "error": f"{configured.upper()} API key is not configured.",
+            **base_meta,
         }
+
+    if configured == "ollama":
+        model_found = OLLAMA_MODEL in ollama_models
+        return {
+            "connected": ollama_available,
+            "model_found": model_found,
+            "model_used": OLLAMA_MODEL,
+            "available_models": ollama_models,
+            "provider": "ollama",
+            "endpoint": OLLAMA_BASE_URL,
+            "error": (
+                ("" if model_found else f"Model '{OLLAMA_MODEL}' not in {ollama_models}")
+                if ollama_available
+                else ollama_probe["error"]
+            ),
+            **base_meta,
+        }
+
+    # configured == "auto": prefer Ollama if running on this machine, otherwise fallback to cloud
+    if ollama_available:
+        model_found = OLLAMA_MODEL in ollama_models
+        return {
+            "connected": True,
+            "model_found": model_found,
+            "model_used": OLLAMA_MODEL,
+            "available_models": ollama_models,
+            "provider": "ollama",
+            "endpoint": OLLAMA_BASE_URL,
+            "error": "" if model_found else f"Model '{OLLAMA_MODEL}' not in {ollama_models}",
+            **base_meta,
+        }
+
+    cloud = _get_cloud_llm_config()
+    if cloud:
+        c_prov = cloud["provider"]
+        return {
+            "connected": True,
+            "model_found": True,
+            "model_used": f"{c_prov}:{cloud['model']}",
+            "available_models": caps.get(f"{c_prov}_models") or [cloud["model"]],
+            "provider": c_prov,
+            "endpoint": "Cloud API",
+            "error": "",
+            **base_meta,
+        }
+
+    return {
+        "connected": False,
+        "model_found": False,
+        "model_used": OLLAMA_MODEL,
+        "available_models": [],
+        "provider": "ollama",
+        "endpoint": OLLAMA_BASE_URL,
+        "error": ollama_probe["error"],
+        **base_meta,
+    }
 
 
 def get_active_model() -> str:
-    """Return the currently active Ollama model name."""
+    """Return the currently active model name."""
+    configured = get_active_provider()
+    if configured in {"gemini", "groq", "openai"}:
+        cloud = _get_cloud_llm_config()
+        if cloud:
+            return f"{cloud['provider']}:{cloud['model']}"
     return OLLAMA_MODEL
 
 
+def set_active_provider(
+    provider: str,
+    model_name: str | None = None,
+    persist_env: bool = True,
+) -> dict[str, str]:
+    """Switch active LLM provider ('auto' | 'ollama' | 'gemini' | 'groq' | 'openai') and optional model."""
+    global OLLAMA_MODEL
+    clean_prov = (provider or "auto").strip().lower()
+    if clean_prov not in VALID_LLM_PROVIDERS:
+        raise ValueError(f"Unsupported provider '{provider}'. Must be one of {sorted(VALID_LLM_PROVIDERS)}.")
+
+    env_updates: dict[str, str] = {"LLM_PROVIDER": clean_prov}
+    os.environ["LLM_PROVIDER"] = clean_prov
+
+    clean_model = (model_name or "").strip()
+    if ":" in clean_model and clean_model.split(":", 1)[0].lower() in {"gemini", "groq", "openai", "ollama"}:
+        clean_model = clean_model.split(":", 1)[1].strip()
+
+    if clean_model:
+        target_prov = clean_prov
+        if target_prov == "auto":
+            if clean_model.lower().startswith("gemini"):
+                target_prov = "gemini"
+            elif clean_model.lower().startswith("gpt"):
+                target_prov = "openai"
+            else:
+                target_prov = "ollama"
+
+        if target_prov == "gemini":
+            os.environ["GEMINI_MODEL"] = clean_model
+            env_updates["GEMINI_MODEL"] = clean_model
+        elif target_prov == "groq":
+            os.environ["GROQ_MODEL"] = clean_model
+            env_updates["GROQ_MODEL"] = clean_model
+        elif target_prov == "openai":
+            os.environ["OPENAI_MODEL"] = clean_model
+            env_updates["OPENAI_MODEL"] = clean_model
+        else:
+            OLLAMA_MODEL = clean_model
+            os.environ["OLLAMA_MODEL"] = clean_model
+            env_updates["OLLAMA_MODEL"] = clean_model
+
+    if persist_env:
+        _persist_env_updates(env_updates)
+
+    return {"provider": clean_prov, "model": get_active_model()}
+
+
 def set_active_model(model_name: str, persist_env: bool = True) -> str:
-    """Switch the active Ollama model at runtime and optionally persist it to .env."""
+    """Switch the active Ollama (or prefixed cloud) model at runtime and optionally persist it to .env."""
     global OLLAMA_MODEL
     cleaned = (model_name or "").strip()
     if not cleaned:
         raise ValueError("Model name cannot be empty.")
 
+    if ":" in cleaned and cleaned.split(":", 1)[0].lower() in {"gemini", "groq", "openai"}:
+        prov, mod = cleaned.split(":", 1)
+        res = set_active_provider(prov.lower(), mod.strip(), persist_env=persist_env)
+        return res["model"]
+
+    if cleaned.lower().startswith("gemini-"):
+        res = set_active_provider("gemini", cleaned, persist_env=persist_env)
+        return res["model"]
+
     OLLAMA_MODEL = cleaned
     os.environ["OLLAMA_MODEL"] = cleaned
 
     if persist_env:
-        env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
-        try:
-            lines: list[str] = []
-            replaced = False
-            if os.path.exists(env_path):
-                with open(env_path, "r", encoding="utf-8") as fh:
-                    for line in fh.readlines():
-                        if re.match(r"^\s*OLLAMA_MODEL\s*=", line):
-                            lines.append(f"OLLAMA_MODEL={cleaned}\n")
-                            replaced = True
-                        else:
-                            lines.append(line)
-            if not replaced:
-                lines.append(f"OLLAMA_MODEL={cleaned}\n")
-            with open(env_path, "w", encoding="utf-8") as fh:
-                fh.writelines(lines)
-        except Exception as exc:
-            logger.debug("Could not persist OLLAMA_MODEL to .env: %s", exc)
+        _persist_env_updates({"OLLAMA_MODEL": cleaned})
 
     return OLLAMA_MODEL
 
