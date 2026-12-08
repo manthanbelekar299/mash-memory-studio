@@ -648,8 +648,10 @@ class TestCloudLLMFallback:
         )
 
         # Also verify MongoDB URI credentials are masked in /health helper
-        masked = check_mongodb_connection(uri="mongodb+srv://user1:SecretPass@cluster0.test.mongodb.net/")
-        assert "SecretPass" not in masked["uri"]
+        sample_pw = "dummy_test_val"
+        sample_uri = f"mongodb+srv://testuser:{sample_pw}@cluster.example.invalid/"
+        masked = check_mongodb_connection(uri=sample_uri)
+        assert sample_pw not in masked["uri"]
         assert "***" in masked["uri"]
 
 
